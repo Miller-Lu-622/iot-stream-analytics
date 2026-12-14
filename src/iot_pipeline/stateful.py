@@ -1,0 +1,95 @@
+"""The per-device state function for ``applyInPandasWithState``.
+
+Spark groups each micro-batch by ``device_id`` and calls the function once per
+device with that device's new readings and its saved ``DeviceDetector``. A
+processing-time timeout fires when a device sends nothing for
+``offline_after_ms``, which raises an ``offline`` alert.
+
+Nothing here imports Spark, so the logic is tested with a fake state object.
+"""
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Iterable, Iterator
+
+import pandas as pd
+
+from iot_pipeline import METRICS
+from iot_pipeline.detector import DetectorParams, DeviceDetector
+
+ANOMALY_COLUMNS = [
+    "device_id", "site", "device_type", "event_ms", "metric", "value", "score", "kind", "fault", "fault_id",
+]
+ANOMALY_SCHEMA = (
+    "device_id string, site string, device_type string, event_ms long, metric string, "
+    "value double, score double, kind string, fault string, fault_id long"
+)
+STATE_SCHEMA = "detector string"
+INPUT_COLUMNS = ["device_id", "site", "device_type", "ts", *METRICS, "fault", "fault_id"]
+
+
+def _frame(rows: list[dict]) -> pd.DataFrame:
+    frame = pd.DataFrame(rows, columns=ANOMALY_COLUMNS)
+    return frame.astype(
+        {"event_ms": "int64", "value": "float64", "score": "float64", "fault_id": "int64"}
+    )
+
+
+def run_detector(det: DeviceDetector, device_id: str, readings: pd.DataFrame) -> list[dict]:
+    rows: list[dict] = []
+    for rec in readings.sort_values("ts", kind="stable").itertuples(index=False):
+        det.site, det.device_type, det.offline = rec.site, rec.device_type, False
+        det.last_seen_ms = max(det.last_seen_ms or 0, int(rec.ts))
+        for found in det.observe_reading({m: getattr(rec, m) for m in METRICS}):
+            rows.append(
+                {
+                    "device_id": device_id,
+                    "site": rec.site,
+                    "device_type": rec.device_type,
+                    "event_ms": int(rec.ts),
+                    "metric": found.metric,
+                    "value": float(found.value),
+                    "score": float(found.score),
+                    "kind": found.kind,
+                    "fault": rec.fault or "",
+                    "fault_id": int(rec.fault_id),
+                }
+            )
+    return rows
+
+
+def make_detect_fn(params: DetectorParams, offline_after_ms: int) -> Callable:
+    def detect(key: tuple, batches: Iterable[pd.DataFrame], state) -> Iterator[pd.DataFrame]:
+        device_id = key[0]
+        if state.hasTimedOut:
+            det = DeviceDetector.from_json(state.get[0], params)
+            rows = []
+            if not det.offline:
+                det.offline = True
+                rows.append(
+                    {
+                        "device_id": device_id,
+                        "site": det.site,
+                        "device_type": det.device_type,
+                        "event_ms": int(det.last_seen_ms or 0),
+                        "metric": "",
+                        "value": math.nan,
+                        "score": offline_after_ms / 1000.0,
+                        "kind": "offline",
+                        "fault": "",
+                        "fault_id": -1,
+                    }
+                )
+            # No new timeout: the next one is set when the device is heard from again.
+            state.update((det.to_json(),))
+            yield _frame(rows)
+            return
+
+        det = DeviceDetector.from_json(state.get[0], params) if state.exists else DeviceDetector(params)
+        frames = [b for b in batches if len(b)]
+        rows = run_detector(det, device_id, pd.concat(frames, ignore_index=True)) if frames else []
+        state.update((det.to_json(),))
+        state.setTimeoutDuration(offline_after_ms)
+        yield _frame(rows)
+
+    return detect

@@ -1,0 +1,188 @@
+"""Simulated IoT devices with labelled fault injection.
+
+Every reading carries the ground truth of the fault active on it (if any), so
+the streaming job's detection quality can be measured rather than eyeballed.
+
+Fault kinds:
+
+* ``spike``: one reading of one metric jumps by 8-15 noise standard deviations.
+* ``drift``: one metric slides away from normal over a few hundred readings,
+  then snaps back (a sensor losing calibration, then being reset).
+* ``stuck``: one metric repeats the same value (a frozen sensor).
+* ``dropout``: the device goes silent for 45-90 s. The first reading after
+  the gap carries the label, since there are no readings during it.
+"""
+from __future__ import annotations
+
+import itertools
+import math
+import random
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from iot_pipeline import FAULT_KINDS, METRICS
+
+# metric -> (baseline, daily-cycle amplitude, noise std)
+PROFILES: dict[str, dict[str, tuple[float, float, float]]] = {
+    "hvac": {
+        "temperature": (21.0, 2.0, 0.15),
+        "humidity": (45.0, 5.0, 0.5),
+        "vibration": (0.8, 0.1, 0.05),
+        "power": (3.2, 0.6, 0.08),
+    },
+    "pump": {
+        "temperature": (38.0, 3.0, 0.25),
+        "humidity": (60.0, 4.0, 0.6),
+        "vibration": (4.5, 0.5, 0.2),
+        "power": (7.5, 1.0, 0.15),
+    },
+    "freezer": {
+        "temperature": (-18.0, 1.0, 0.1),
+        "humidity": (30.0, 3.0, 0.4),
+        "vibration": (0.4, 0.05, 0.03),
+        "power": (1.8, 0.3, 0.05),
+    },
+}
+
+
+@dataclass(frozen=True)
+class FaultConfig:
+    rate: float = 0.0005  # chance per reading that a new fault starts
+    weights: tuple[float, float, float, float] = (0.4, 0.25, 0.2, 0.15)  # spike, drift, stuck, dropout
+    drift_readings: tuple[int, int] = (100, 300)
+    drift_sigma: float = 12.0  # offset at the end of a drift, in noise std
+    stuck_readings: tuple[int, int] = (40, 120)
+    dropout_seconds: tuple[float, float] = (45.0, 90.0)
+    spike_sigma: tuple[float, float] = (8.0, 15.0)
+
+
+@dataclass
+class _ActiveFault:
+    kind: str
+    fault_id: int
+    metric: str
+    total: int = 1
+    remaining: int = 1
+    sign: float = 1.0
+    magnitude: float = 0.0
+    frozen: float | None = None
+    until_ms: int = 0
+
+
+class Device:
+    def __init__(
+        self,
+        device_id: str,
+        site: str,
+        device_type: str,
+        rng: random.Random,
+        faults: FaultConfig = FaultConfig(),
+        next_fault_id: Callable[[], int] | None = None,
+        cycle_seconds: float = 3600.0,
+    ):
+        if device_type not in PROFILES:
+            raise ValueError(f"unknown device type {device_type!r}")
+        self.device_id = device_id
+        self.site = site
+        self.device_type = device_type
+        self.profile = PROFILES[device_type]
+        self.rng = rng
+        self.faults = faults
+        self.next_fault_id = next_fault_id or itertools.count(1).__next__
+        self.cycle_ms = cycle_seconds * 1000.0
+        self.phase = rng.uniform(0, 2 * math.pi)
+        self.seq = 0
+        self.active: _ActiveFault | None = None
+
+    def _normal(self, metric: str, now_ms: int) -> float:
+        base, amplitude, noise = self.profile[metric]
+        cycle = amplitude * math.sin(2 * math.pi * now_ms / self.cycle_ms + self.phase)
+        return base + cycle + self.rng.gauss(0.0, noise)
+
+    def _start_fault(self, now_ms: int) -> None:
+        kind = self.rng.choices(FAULT_KINDS, weights=self.faults.weights)[0]
+        fault = _ActiveFault(
+            kind=kind,
+            fault_id=self.next_fault_id(),
+            metric=self.rng.choice(METRICS),
+            sign=self.rng.choice((-1.0, 1.0)),
+        )
+        if kind == "spike":
+            fault.magnitude = self.rng.uniform(*self.faults.spike_sigma)
+        elif kind == "drift":
+            fault.total = fault.remaining = self.rng.randint(*self.faults.drift_readings)
+            fault.magnitude = self.faults.drift_sigma
+        elif kind == "stuck":
+            fault.total = fault.remaining = self.rng.randint(*self.faults.stuck_readings)
+        else:  # dropout
+            fault.until_ms = now_ms + int(1000 * self.rng.uniform(*self.faults.dropout_seconds))
+        self.active = fault
+
+    def reading(self, now_ms: int) -> dict | None:
+        """The reading at ``now_ms``, or None while the device is silent."""
+        label = ("", -1)
+        if self.active is not None and self.active.kind == "dropout":
+            if now_ms < self.active.until_ms:
+                return None
+            label = ("dropout", self.active.fault_id)
+            self.active = None
+        elif self.active is None and self.rng.random() < self.faults.rate:
+            self._start_fault(now_ms)
+            if self.active.kind == "dropout":
+                return None
+
+        values = {m: self._normal(m, now_ms) for m in METRICS}
+        fault = self.active
+        if fault is not None:
+            noise = self.profile[fault.metric][2]
+            if fault.kind == "spike":
+                values[fault.metric] += fault.sign * fault.magnitude * noise
+            elif fault.kind == "drift":
+                progress = (fault.total - fault.remaining + 1) / fault.total
+                values[fault.metric] += fault.sign * fault.magnitude * noise * progress
+            elif fault.kind == "stuck":
+                if fault.frozen is None:
+                    fault.frozen = round(values[fault.metric], 4)
+                values[fault.metric] = fault.frozen
+            label = (fault.kind, fault.fault_id)
+            fault.remaining -= 1
+            if fault.remaining <= 0:
+                self.active = None
+
+        self.seq += 1
+        reading = {
+            "device_id": self.device_id,
+            "site": self.site,
+            "device_type": self.device_type,
+            "ts": now_ms,
+            "seq": self.seq,
+            "fault": label[0],
+            "fault_id": label[1],
+        }
+        reading.update({m: round(v, 4) for m, v in values.items()})
+        return reading
+
+
+def build_fleet(
+    devices: int,
+    sites: int,
+    seed: int = 7,
+    faults: FaultConfig = FaultConfig(),
+) -> list[Device]:
+    """A reproducible fleet spread over ``sites`` sites and all device types."""
+    rng = random.Random(seed)
+    counter = itertools.count(1)
+    types = sorted(PROFILES)
+    fleet = []
+    for i in range(devices):
+        fleet.append(
+            Device(
+                device_id=f"dev-{i:05d}",
+                site=f"site-{i % sites:02d}",
+                device_type=types[i % len(types)],
+                rng=random.Random(rng.random()),
+                faults=faults,
+                next_fault_id=counter.__next__,
+            )
+        )
+    return fleet

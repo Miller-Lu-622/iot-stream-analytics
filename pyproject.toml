@@ -1,0 +1,18 @@
+[project]
+name = "iot-stream-analytics"
+version = "0.1.0"
+description = "Real-time IoT sensor analytics: Kafka, Spark Structured Streaming, InfluxDB and Grafana"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

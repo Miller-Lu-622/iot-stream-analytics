@@ -1,0 +1,110 @@
+"""Publish simulated sensor readings to Kafka at a fixed rate.
+
+``DEVICES x RATE_HZ`` readings per second, keyed by device id so each device's
+readings stay in order within a partition. A small share of readings is held
+back for 2-15 s before sending, to exercise the streaming job's watermark.
+
+    python -m iot_pipeline.simulator
+"""
+from __future__ import annotations
+
+import heapq
+import json
+import logging
+import random
+import signal
+import time
+
+from confluent_kafka import Producer
+
+from iot_pipeline.config import SimulatorConfig
+from iot_pipeline.devices import FaultConfig, build_fleet
+
+log = logging.getLogger("simulator")
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    cfg = SimulatorConfig()
+    fleet = build_fleet(cfg.devices, cfg.sites, seed=cfg.seed, faults=FaultConfig(rate=cfg.fault_rate))
+    producer = Producer(
+        {
+            "bootstrap.servers": cfg.kafka_bootstrap,
+            "linger.ms": 20,
+            "batch.size": 262144,
+            "compression.type": "lz4",
+            "acks": "1",
+            "queue.buffering.max.messages": 1_000_000,
+        }
+    )
+    rng = random.Random(cfg.seed + 1)
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    def send(key: bytes, value: bytes) -> None:
+        while True:
+            try:
+                producer.produce(cfg.topic, value=value, key=key)
+                return
+            except BufferError:
+                producer.poll(0.05)
+
+    interval = 1.0 / cfg.rate_hz
+    delayed: list[tuple[float, int, bytes, bytes]] = []
+    tie = 0
+    sent = faulty = late = 0
+    window_start = time.monotonic()
+    next_tick = time.monotonic()
+    log.info("publishing %d devices x %.1f Hz = %.0f readings/s to %s",
+             cfg.devices, cfg.rate_hz, cfg.devices * cfg.rate_hz, cfg.topic)
+
+    while not stopping:
+        now_ms = int(time.time() * 1000)
+        mono = time.monotonic()
+        for device in fleet:
+            reading = device.reading(now_ms)
+            if reading is None:
+                continue
+            key = device.device_id.encode()
+            value = json.dumps(reading, separators=(",", ":")).encode()
+            if reading["fault"]:
+                faulty += 1
+            if rng.random() < cfg.late_fraction:
+                tie += 1
+                heapq.heappush(delayed, (mono + rng.uniform(2.0, 15.0), tie, key, value))
+                late += 1
+                continue
+            send(key, value)
+            sent += 1
+        while delayed and delayed[0][0] <= mono:
+            _, _, key, value = heapq.heappop(delayed)
+            send(key, value)
+            sent += 1
+        producer.poll(0)
+
+        elapsed = mono - window_start
+        if elapsed >= cfg.stats_every_s:
+            log.info("sent %.0f/s (faulty %d, delayed %d, queued %d)", sent / elapsed, faulty, late, len(producer))
+            sent = faulty = late = 0
+            window_start = mono
+
+        next_tick += interval
+        pause = next_tick - time.monotonic()
+        if pause > 0:
+            time.sleep(pause)
+        elif pause < -1.0:
+            log.warning("falling behind by %.1fs; lower DEVICES or RATE_HZ", -pause)
+            next_tick = time.monotonic()
+
+    log.info("flushing")
+    producer.flush(10)
+
+
+if __name__ == "__main__":
+    main()

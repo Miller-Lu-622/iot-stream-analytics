@@ -1,0 +1,176 @@
+"""Per-device streaming anomaly detection.
+
+Each metric keeps two exponentially weighted averages and a noise estimate:
+
+* ``fast`` (alpha 0.1) follows the signal closely. The noise estimate ``var``
+  is the EWMA (alpha 0.02) of the squared one-step residual ``value - fast``,
+  which leaves out slow trends such as the daily cycle or a drift.
+* A reading whose residual is ``threshold`` noise standard deviations or more
+  is a ``zscore`` alert (a spike).
+* ``slow`` (alpha 0.002) lags far behind. A drift is too gradual to show up as
+  a spike, but it pulls ``fast`` away from ``slow``; when the gap reaches
+  ``drift_threshold`` standard deviations a ``drift`` alert is raised, once
+  per episode, and ``slow`` is frozen until the signal comes back. A jump straight back to the slow
+  level ends the drift without an alert.
+* A metric that repeats the same value ``stuck_after`` times in a row raises
+  a ``stuck`` alert (a frozen sensor).
+
+Flagged or repeated values do not update anything, so faults don't teach the
+detector that they are normal. A shift that lasts ``relearn_after`` readings is
+accepted as the new normal.
+
+The detector is plain Python so it can be unit tested without Spark; the Spark
+job keeps one per device in streaming state (see ``stateful.py``).
+"""
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict, dataclass, field
+
+from iot_pipeline import METRICS
+
+DEFAULT_MIN_STD = {"temperature": 0.05, "humidity": 0.2, "vibration": 0.02, "power": 0.03}
+
+
+@dataclass(frozen=True)
+class DetectorParams:
+    threshold: float = 5.0
+    drift_threshold: float = 4.0
+    fast_alpha: float = 0.1
+    slow_alpha: float = 0.002
+    var_alpha: float = 0.02
+    warmup: int = 100
+    stuck_after: int = 25
+    relearn_after: int = 600
+    min_std: dict = field(default_factory=lambda: dict(DEFAULT_MIN_STD))
+
+
+@dataclass
+class MetricStats:
+    fast: float = 0.0
+    slow: float = 0.0
+    var: float = 0.0
+    n: int = 0
+    last: float | None = None
+    repeats: int = 0
+    flagged_run: int = 0
+    drifting: bool = False
+    drift_run: int = 0
+
+
+@dataclass(frozen=True)
+class Detection:
+    metric: str
+    value: float
+    kind: str
+    score: float
+
+
+def _ewma(current: float, value: float, alpha: float) -> float:
+    return current + alpha * (value - current)
+
+
+class DeviceDetector:
+    def __init__(self, params: DetectorParams = DetectorParams()):
+        self.params = params
+        self.stats: dict[str, MetricStats] = {}
+        self.last_seen_ms: int | None = None
+        self.site = ""
+        self.device_type = ""
+        self.offline = False
+
+    @staticmethod
+    def _reset(s: MetricStats) -> None:
+        s.fast = s.slow = s.var = 0.0
+        s.n = s.flagged_run = s.drift_run = 0
+        s.drifting = False
+
+    def observe(self, metric: str, value: float | None) -> list[Detection]:
+        if value is None or (isinstance(value, float) and math.isnan(value)):
+            return []
+        p = self.params
+        s = self.stats.setdefault(metric, MetricStats())
+        found: list[Detection] = []
+
+        repeated = s.last is not None and value == s.last
+        s.repeats = s.repeats + 1 if repeated else 0
+        s.last = value
+        if s.repeats == p.stuck_after:
+            found.append(Detection(metric, value, "stuck", float(s.repeats)))
+        if repeated:
+            return found  # a frozen value says nothing about the real signal
+
+        residual = value - s.fast
+        if s.n < p.warmup:
+            if s.n > 0:
+                s.var += (residual * residual - s.var) / s.n
+            s.fast = _ewma(s.fast, value, max(p.fast_alpha, 1.0 / (s.n + 1)))
+            s.slow = _ewma(s.slow, value, 1.0 / (s.n + 1))
+            s.n += 1
+            return found
+
+        std = max(math.sqrt(s.var), p.min_std.get(metric, 1e-9))
+
+        # Spikes: one reading far from where the signal just was.
+        z = residual / std
+        if abs(z) >= p.threshold and abs(value - s.slow) / std < p.drift_threshold:
+            # A jump back to the long-run level (a drift being reset) is a recovery, not a spike.
+            s.fast, s.drifting, s.drift_run, s.flagged_run = value, False, 0, 0
+            return found
+        if abs(z) >= p.threshold:
+            found.append(Detection(metric, value, "zscore", z))
+            s.flagged_run += 1
+            if s.flagged_run >= p.relearn_after:
+                self._reset(s)
+            return found
+        s.flagged_run = 0
+        s.var = _ewma(s.var, residual * residual, p.var_alpha)
+        s.fast = _ewma(s.fast, value, p.fast_alpha)
+        s.n += 1
+
+        # Drift: the recent level pulling away from the long-run level.
+        gap = (s.fast - s.slow) / std
+        if not s.drifting and abs(gap) >= p.drift_threshold:
+            s.drifting = True
+            found.append(Detection(metric, value, "drift", gap))
+        elif s.drifting and abs(gap) < p.drift_threshold / 2:
+            s.drifting = False
+            s.drift_run = 0
+        if s.drifting:
+            s.drift_run += 1
+            if s.drift_run >= p.relearn_after:  # a lasting shift: accept it
+                s.slow, s.drifting, s.drift_run = s.fast, False, 0
+            return found
+
+        s.slow = _ewma(s.slow, value, p.slow_alpha)
+        return found
+
+    def observe_reading(self, reading: dict) -> list[Detection]:
+        found: list[Detection] = []
+        for metric in METRICS:
+            found.extend(self.observe(metric, reading.get(metric)))
+        return found
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "stats": {m: asdict(s) for m, s in self.stats.items()},
+                "last_seen_ms": self.last_seen_ms,
+                "site": self.site,
+                "device_type": self.device_type,
+                "offline": self.offline,
+            },
+            separators=(",", ":"),
+        )
+
+    @classmethod
+    def from_json(cls, text: str, params: DetectorParams = DetectorParams()) -> DeviceDetector:
+        data = json.loads(text)
+        det = cls(params)
+        det.stats = {m: MetricStats(**s) for m, s in data["stats"].items()}
+        det.last_seen_ms = data["last_seen_ms"]
+        det.site = data["site"]
+        det.device_type = data["device_type"]
+        det.offline = data["offline"]
+        return det

@@ -1,0 +1,115 @@
+"""Replay the simulator through the detector without Kafka or Spark.
+
+Runs the same fleet, fault injection and per-device state function as the
+streaming job, in simulated time, and scores the alerts against the fault
+labels. Useful for tuning detector parameters in seconds rather than minutes.
+
+    python -m iot_pipeline.replay --devices 100 --minutes 60
+"""
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+
+import pandas as pd
+
+from iot_pipeline.detector import DetectorParams
+from iot_pipeline.devices import FaultConfig, build_fleet
+from iot_pipeline.evaluation import evaluate
+from iot_pipeline.stateful import make_detect_fn
+
+
+class _State:
+    def __init__(self):
+        self.value = None
+        self.hasTimedOut = False
+
+    @property
+    def exists(self):
+        return self.value is not None
+
+    @property
+    def get(self):
+        return self.value
+
+    def update(self, value):
+        self.value = value
+
+    def setTimeoutDuration(self, ms):
+        pass
+
+
+def replay(
+    devices: int = 100,
+    minutes: float = 60,
+    rate_hz: float = 5,
+    batch_seconds: float = 2,
+    offline_after_ms: int = 30_000,
+    seed: int = 7,
+    fault_rate: float = 0.0005,
+    params: DetectorParams | None = None,
+) -> dict:
+    fleet = build_fleet(devices, 8, seed=seed, faults=FaultConfig(rate=fault_rate))
+    detect = make_detect_fn(params or DetectorParams(), offline_after_ms)
+    states = defaultdict(_State)
+    last_seen_wall: dict[str, int] = {}
+    step = int(1000 / rate_hz)
+    start = 1_700_000_000_000
+    end = start + int(minutes * 60_000)
+    batch_ms = int(batch_seconds * 1000)
+    faults, alerts = [], []
+
+    t = start
+    while t < end:
+        pending = defaultdict(list)
+        for now in range(t, min(t + batch_ms, end), step):
+            for device in fleet:
+                r = device.reading(now)
+                if r is not None:
+                    pending[r["device_id"]].append(r)
+                    if r["fault"]:
+                        faults.append((r["device_id"], r["fault"], r["fault_id"], r["ts"]))
+        batch_end = t + batch_ms
+        for device in fleet:
+            did = device.device_id
+            state = states[did]
+            if did in pending:
+                out = next(detect((did,), iter([pd.DataFrame(pending[did])]), state))
+                last_seen_wall[did] = batch_end
+            elif state.exists and batch_end - last_seen_wall.get(did, batch_end) >= offline_after_ms:
+                state.hasTimedOut = True
+                out = next(detect((did,), iter([]), state))
+                state.hasTimedOut = False
+                last_seen_wall[did] = batch_end  # timeout fires once until heard from again
+            else:
+                continue
+            alerts.extend(out.to_dict("records"))
+        t = batch_end
+
+    fault_df = pd.DataFrame(faults, columns=["device_id", "kind", "fault_id", "first_ms"])
+    alert_df = pd.DataFrame(alerts)
+    if alert_df.empty:
+        alert_df = pd.DataFrame(columns=["device_id", "kind", "fault", "fault_id", "event_ms"])
+    result = evaluate(fault_df, alert_df[["device_id", "kind", "fault", "fault_id", "event_ms"]])
+    result["readings"] = int(devices * minutes * 60 * rate_hz)
+    result["alert_kinds"] = alert_df["kind"].value_counts().to_dict()
+    false = alert_df[(alert_df["kind"] != "offline") & (alert_df["fault"] == "")]
+    result["false_by_kind"] = false["kind"].value_counts().to_dict()
+    return result
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--devices", type=int, default=100)
+    parser.add_argument("--minutes", type=float, default=60)
+    parser.add_argument("--seed", type=int, default=7)
+    args = parser.parse_args()
+    result = replay(args.devices, args.minutes, seed=args.seed)
+    print(result["per_kind"].to_string(index=False))
+    print(f"\nreadings {result['readings']:,}  alerts {result['alerts']}  true {result['true_alerts']}  "
+          f"false {result['false_alerts']}  precision {result['precision']:.1%}")
+    print("alerts by kind:", result["alert_kinds"], " false by kind:", result["false_by_kind"])
+
+
+if __name__ == "__main__":
+    main()
