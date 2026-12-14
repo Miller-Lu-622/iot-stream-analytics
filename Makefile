@@ -1,4 +1,4 @@
-.PHONY: up down logs test report clean
+.PHONY: up down logs test report clean hdfs-ls sql
 
 up:            ## build and start everything
 	docker compose up -d --build
@@ -17,3 +17,12 @@ test:
 
 report:        ## summarise the last 5 minutes from InfluxDB
 	docker compose exec spark python3 -m iot_pipeline.report --minutes 5
+
+hdfs-ls:       ## what is on HDFS
+	docker compose exec namenode hdfs dfs -du -h /iot/raw/readings /iot/reports/site_minute
+	docker compose exec namenode hdfs dfs -ls /iot/raw/readings
+
+sql:           ## latest per-minute batch report, straight from HDFS with Spark SQL
+	docker compose exec -w /tmp batch /opt/spark/bin/spark-sql --master local[1] -S -e \
+	  "SELECT minute, site, readings, devices, round(completeness, 4) AS completeness, late_readings, duplicates \
+	   FROM parquet.\`hdfs://namenode:8020/iot/reports/site_minute\` ORDER BY minute DESC, site LIMIT 16"

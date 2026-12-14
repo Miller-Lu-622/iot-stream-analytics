@@ -29,6 +29,8 @@ class StreamConfig:
     trigger_anomalies: str = _env("TRIGGER_ANOMALIES", "5 seconds")
     trigger_aggregates: str = _env("TRIGGER_AGGREGATES", "10 seconds")
     offline_after_ms: int = int(float(_env("OFFLINE_AFTER_SECONDS", "30")) * 1000)
+    raw_path: str = _env("RAW_PATH", "")  # e.g. hdfs://namenode:8020/iot/raw/readings; empty = don't archive
+    trigger_raw: str = _env("TRIGGER_RAW", "30 seconds")
 
     @staticmethod
     def detector_params() -> DetectorParams:

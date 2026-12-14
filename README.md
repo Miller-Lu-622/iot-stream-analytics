@@ -3,7 +3,9 @@
 A real-time sensor analytics pipeline: simulated IoT devices publish to **Kafka**,
 **Spark Structured Streaming** aggregates the readings and detects anomalies per
 device, results land in **InfluxDB**, and **Grafana** shows the fleet, the alerts
-and the pipeline's own health. One `docker compose up` starts all of it.
+and the pipeline's own health. Every raw reading is also archived to **HDFS** as
+Parquet, where a **Spark batch job** checks each minute of data independently of
+the stream. One `docker compose up` starts all of it.
 
 The simulator labels every fault it injects, so detection quality is measured
 (precision, recall, detection delay), not just eyeballed.
@@ -23,6 +25,11 @@ flowchart LR
     det --> influx
     det -->|alerts| kafka
     pipe --> influx
+    kafka --> raw["raw archive<br/>Parquet by date/hour"]
+    raw --> hdfs[(HDFS)]
+    hdfs --> batch["Spark batch job<br/>every minute"]
+    batch -->|per-site minute reports| hdfs
+    batch --> influx
     influx --> grafana["Grafana"]
 ```
 
@@ -35,7 +42,9 @@ flowchart LR
 | Anomaly detection | `applyInPandasWithState` keeps a detector per device in Spark's state store. Alerts go to InfluxDB and to a Kafka `alerts` topic. |
 | Offline devices | A processing-time timeout on the per-device state raises an `offline` alert when a device is quiet for 30 s. |
 | Self-monitoring | A `StreamingQueryListener` writes Spark's progress (rows/s, batch duration, state size) for every query; a third query records throughput and event-to-Spark latency per micro-batch. |
-| Dashboard | Grafana, provisioned from files: throughput, latency, per-site temperature, alerts by kind, and an alert log next to the ground truth. |
+| Raw archive | A fourth streaming query writes every reading (with its Kafka partition and offset) to HDFS as Parquet, partitioned by event date and hour, every 30 s. Spark checkpoints live on HDFS too. |
+| Batch layer | A separate Spark job wakes every minute, finds the minutes that are complete (event time at least 2 minutes old), reads only the matching hour partitions and writes a per-site report for each minute: readings, devices, completeness against the expected rate, late readings and duplicates. |
+| Dashboard | Grafana, provisioned from files: throughput, latency, per-site temperature, alerts by kind, an alert log next to the ground truth, and the batch layer (stream vs batch counts, completeness, batch lag). |
 
 ### Detection
 
@@ -68,7 +77,8 @@ make up          # or: docker compose up -d --build
 | | |
 |---|---|
 | Grafana | http://localhost:3000 (dashboard opens by default; admin/admin to edit) |
-| Spark UI | http://localhost:4040 |
+| Spark UI | http://localhost:4040 (stream), http://localhost:4041 (batch) |
+| HDFS NameNode UI | http://localhost:9870 |
 | InfluxDB | http://localhost:8086 (admin / local-dev-password) |
 | Kafka from the host | `localhost:29092` |
 
@@ -88,8 +98,15 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
   --bootstrap-server kafka:9092 --topic alerts
 ```
 
+Look at HDFS and query the batch reports with Spark SQL:
+
+```bash
+make hdfs-ls     # raw Parquet and report files on HDFS
+make sql         # latest per-site minute reports
+```
+
 `make down` stops everything and keeps the data; `make clean` also deletes
-InfluxDB data and Spark checkpoints.
+InfluxDB data, HDFS and Spark checkpoints.
 
 ## Results
 
@@ -119,6 +136,11 @@ The same detector replayed offline (`python -m iot_pipeline.replay --devices 60
 gives 98-100% recall per fault kind and 97.7% precision. A shorter replay runs
 in CI as a regression test.
 
+With HDFS and the batch job running as well, the stream numbers stay the same
+(p95 latency about 5.8 s), and each per-minute batch run takes about 3.7 s. The
+batch counts match the stream counts minute for minute, and per-site
+completeness is 90-100% (the gaps are the simulated dropouts).
+
 ### What running it for real taught me
 
 The unit tests and the first replay all passed, and the first live run still
@@ -138,6 +160,10 @@ went wrong in three ways:
    host's clock, 37 s apart) taking turns, so event timestamps jumped back and
    forth. It showed up as 42 s latency spikes and fault episodes lasting longer
    than their readings allowed. Event-time pipelines need one steady clock.
+4. **The official Hadoop image is x86 only.** On an ARM laptop it ran under
+   emulation and the NameNode took over 10 minutes to start. Hadoop is pure
+   Java, so the project builds its own small image from a JRE and the release
+   tarball, which starts in seconds on either architecture.
 
 ## Layout
 
@@ -152,7 +178,10 @@ src/iot_pipeline/
   evaluation.py   precision / recall / delay against fault labels
   replay.py       offline replay of simulator + detector
   report.py       run summary from InfluxDB
-docker/           Spark and simulator images
+  schedule.py     which minutes the batch job should process
+  batch_job.py    per-minute batch job over the HDFS archive
+docker/           Spark, simulator and Hadoop images
+hadoop/           HDFS configuration
 grafana/          provisioned data source and dashboard
 tests/            pytest, no Spark or Kafka needed
 ```
@@ -176,7 +205,16 @@ images.
   in latency at this load.
 - **InfluxDB writes happen on the driver** in `foreachBatch`. Aggregates and
   alerts are small after Spark has reduced them, and it keeps the InfluxDB client
-  out of the executors. Raw readings are not stored.
+  out of the executors. Raw readings go to HDFS, not InfluxDB.
+- **Batch over the archive, not over Kafka**: the batch job only trusts a
+  minute once its event time is 2 minutes old (longer than the latest a reading
+  arrives), reads only that hour's partitions, and overwrites the minute's
+  partition, so re-running a minute is safe. A small state file on HDFS records
+  the last minute done, so a restart carries on where it stopped and catches up
+  at most an hour at a time.
+- **Stream vs batch** is a cross-check: two independent paths count the same
+  readings. If they disagree, either the stream dropped data or the archive is
+  incomplete.
 - **Update mode for windows**: a window's row is rewritten as late readings
   arrive until the watermark passes; InfluxDB overwrites a point with the same
   tags and timestamp, so the sink is idempotent.

@@ -14,7 +14,7 @@ RUN (command -v pip3 >/dev/null || (apt-get update && apt-get install -y --no-in
  && pip3 install --no-cache-dir -r /tmp/requirements.txt
 
 COPY src/iot_pipeline /opt/app/iot_pipeline
-COPY docker/run_stream.py /opt/app/run_stream.py
+COPY docker/run_stream.py docker/run_batch.py /opt/app/
 RUN mkdir -p /checkpoints && chown -R spark:spark /checkpoints
 
 ENV PYTHONPATH=/opt/app PYSPARK_PYTHON=python3 PYTHONWARNINGS=ignore::FutureWarning

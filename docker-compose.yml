@@ -48,6 +48,54 @@ services:
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe
     restart: "no"
 
+  namenode:
+    build: &hadoop-build
+      context: .
+      dockerfile: docker/hadoop.Dockerfile
+    image: iot-stream-hadoop:3.4.1
+    hostname: namenode
+    command: ["namenode"]
+    ports:
+      - "9870:9870"
+    volumes:
+      - hdfs-name:/data
+    healthcheck:
+      test: ["CMD-SHELL", "hdfs dfsadmin -safemode get | grep -q OFF"]
+      interval: 10s
+      timeout: 30s
+      start_period: 30s
+      retries: 20
+
+  datanode:
+    build: *hadoop-build
+    image: iot-stream-hadoop:3.4.1
+    hostname: datanode
+    command: ["datanode"]
+    volumes:
+      - hdfs-data:/data
+    depends_on:
+      namenode:
+        condition: service_healthy
+
+  hdfs-init:
+    build: *hadoop-build
+    image: iot-stream-hadoop:3.4.1
+    depends_on:
+      namenode:
+        condition: service_healthy
+      datanode:
+        condition: service_started
+    command:
+      - /bin/bash
+      - -c
+      - |
+        set -e
+        until hdfs dfsadmin -report 2>/dev/null | grep -q "Live datanodes (1)"; do sleep 2; done
+        hdfs dfs -mkdir -p /iot/raw /iot/reports /iot/state /iot/checkpoints
+        hdfs dfs -chmod -R 777 /iot
+        hdfs dfs -ls /iot
+    restart: "no"
+
   influxdb:
     image: influxdb:2.10.3
     environment:
@@ -94,15 +142,40 @@ services:
         condition: service_completed_successfully
       influxdb:
         condition: service_healthy
+      hdfs-init:
+        condition: service_completed_successfully
     environment:
       <<: *influx-env
       KAFKA_BOOTSTRAP: kafka:9092
       OFFLINE_AFTER_SECONDS: ${OFFLINE_AFTER_SECONDS:-30}
       Z_THRESHOLD: ${Z_THRESHOLD:-5.0}
+      CHECKPOINT_DIR: hdfs://namenode:8020/iot/checkpoints
+      RAW_PATH: hdfs://namenode:8020/iot/raw/readings
+      HADOOP_USER_NAME: spark
     ports:
       - "4040:4040"
-    volumes:
-      - spark-checkpoints:/checkpoints
+    restart: unless-stopped
+
+  batch:
+    build:
+      context: .
+      dockerfile: docker/spark.Dockerfile
+    command: ["/opt/spark/bin/spark-submit", "--master", "local[2]", "--driver-memory", "1g",
+              "--conf", "spark.ui.port=4041", "/opt/app/run_batch.py"]
+    depends_on:
+      hdfs-init:
+        condition: service_completed_successfully
+      influxdb:
+        condition: service_healthy
+    environment:
+      <<: *influx-env
+      RAW_PATH: hdfs://namenode:8020/iot/raw/readings
+      REPORT_PATH: hdfs://namenode:8020/iot/reports/site_minute
+      STATE_PATH: hdfs://namenode:8020/iot/state/batch_last_minute
+      EXPECTED_HZ: ${RATE_HZ:-5}
+      HADOOP_USER_NAME: spark
+    ports:
+      - "4041:4041"
     restart: unless-stopped
 
   simulator:
@@ -123,4 +196,5 @@ services:
 
 volumes:
   influx-data:
-  spark-checkpoints:
+  hdfs-name:
+  hdfs-data:

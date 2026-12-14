@@ -9,6 +9,9 @@ Three streaming queries read the same Kafka topic:
   quiet raise an ``offline`` alert through a processing-time timeout.
 * ``pipeline``: per micro-batch throughput and event-to-Spark latency, plus the
   simulator's fault labels (ground truth for the detection report).
+* ``raw_to_hdfs`` (when ``RAW_PATH`` is set): every reading archived as Parquet,
+  partitioned by event date and hour, for the per-minute batch job
+  (``batch_job.py``) and ad hoc Spark SQL.
 
 A ``StreamingQueryListener`` writes Spark's own progress metrics (input and
 processed rows per second, batch duration) for every query.
@@ -89,8 +92,10 @@ def build_readings(spark: SparkSession, cfg: StreamConfig) -> DataFrame:
         raw.select(
             F.from_json(F.col("value").cast("string"), READING_SCHEMA).alias("r"),
             F.col("timestamp").alias("kafka_ts"),
+            F.col("partition").alias("kafka_partition"),
+            F.col("offset").alias("kafka_offset"),
         )
-        .select("r.*", "kafka_ts")
+        .select("r.*", "kafka_ts", "kafka_partition", "kafka_offset")
         .where(F.col("device_id").isNotNull() & F.col("ts").isNotNull())
         .withColumn("event_time", F.expr("timestamp_millis(ts)"))
     )
@@ -246,6 +251,20 @@ def main() -> None:
             .start()
         )
 
+    if cfg.raw_path:
+        (
+            readings.withColumn("date", F.date_format("event_time", "yyyy-MM-dd"))
+            .withColumn("hour", F.hour("event_time"))
+            .drop("event_time")
+            .writeStream.queryName("raw_to_hdfs")
+            .format("parquet")
+            .option("path", cfg.raw_path)
+            .option("checkpointLocation", f"{cfg.checkpoint_dir}/raw_to_hdfs")
+            .partitionBy("date", "hour")
+            .outputMode("append")
+            .trigger(processingTime=cfg.trigger_raw)
+            .start()
+        )
     start(readings, "pipeline", write_pipeline, "append", cfg.trigger_pipeline)
     start(anomalies, "anomalies", write_anomalies, "append", cfg.trigger_anomalies)
     start(windowed, "aggregates", write_aggregates, "update", cfg.trigger_aggregates)
