@@ -98,15 +98,12 @@ def build_readings(spark: SparkSession, cfg: StreamConfig) -> DataFrame:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    logging.getLogger("py4j").setLevel(logging.WARNING)
     cfg = StreamConfig()
     spark = (
         SparkSession.builder.appName("iot-stream-analytics")
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.shuffle.partitions", cfg.shuffle_partitions)
-        .config(
-            "spark.sql.streaming.stateStore.providerClass",
-            "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider",
-        )
         .config("spark.sql.streaming.metricsEnabled", "true")
         .getOrCreate()
     )

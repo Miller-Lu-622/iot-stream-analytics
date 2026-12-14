@@ -64,12 +64,18 @@ def test_daily_cycle_is_not_drift():
     assert feed(det, "temperature", values) == []
 
 
-def test_persistent_shift_is_relearnt():
+def test_level_shift_alerts_once_then_settles():
     det = DeviceDetector(DetectorParams(relearn_after=100))
     feed(det, "humidity", noise(300, mean=45.0, std=0.5))
-    shifted = noise(1000, mean=60.0, std=0.5, seed=4)
-    flagged = feed(det, "humidity", shifted)
-    assert 100 <= len(flagged) < 200
+    flagged = feed(det, "humidity", noise(1000, mean=60.0, std=0.5, seed=4))
+    assert [f.kind for f in flagged] == ["zscore", "drift"]
+
+
+def test_baseline_learnt_during_a_fault_recovers_quietly():
+    det = DeviceDetector()
+    feed(det, "humidity", noise(150, mean=51.0, std=0.5))  # started mid-drift
+    flagged = feed(det, "humidity", noise(2000, mean=45.0, std=0.5, seed=6))
+    assert len(flagged) <= 2
 
 
 def test_stuck_sensor():

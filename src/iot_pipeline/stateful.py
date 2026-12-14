@@ -39,7 +39,9 @@ def run_detector(det: DeviceDetector, device_id: str, readings: pd.DataFrame) ->
     rows: list[dict] = []
     for rec in readings.sort_values("ts", kind="stable").itertuples(index=False):
         det.site, det.device_type, det.offline = rec.site, rec.device_type, False
-        det.last_seen_ms = max(det.last_seen_ms or 0, int(rec.ts))
+        if det.last_seen_ms is not None and int(rec.ts) <= det.last_seen_ms:
+            continue  # arrived out of order: the detector works on the sequence; aggregates still count it
+        det.last_seen_ms = int(rec.ts)
         for found in det.observe_reading({m: getattr(rec, m) for m in METRICS}):
             rows.append(
                 {

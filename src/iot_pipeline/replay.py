@@ -2,13 +2,16 @@
 
 Runs the same fleet, fault injection and per-device state function as the
 streaming job, in simulated time, and scores the alerts against the fault
-labels. Useful for tuning detector parameters in seconds rather than minutes.
+labels. Like the live pipeline, the fleet is already running when detection
+starts (so some faults are in progress), and a share of readings arrives late.
+Useful for tuning detector parameters in seconds rather than minutes.
 
     python -m iot_pipeline.replay --devices 100 --minutes 60
 """
 from __future__ import annotations
 
 import argparse
+import random
 from collections import defaultdict
 
 import pandas as pd
@@ -47,6 +50,8 @@ def replay(
     offline_after_ms: int = 30_000,
     seed: int = 7,
     fault_rate: float = 0.0005,
+    late_fraction: float = 0.005,
+    head_start_seconds: float = 60,
     params: DetectorParams | None = None,
 ) -> dict:
     fleet = build_fleet(devices, 8, seed=seed, faults=FaultConfig(rate=fault_rate))
@@ -54,22 +59,39 @@ def replay(
     states = defaultdict(_State)
     last_seen_wall: dict[str, int] = {}
     step = int(1000 / rate_hz)
-    start = 1_700_000_000_000
+    rng = random.Random(seed + 1)
+    origin = 1_700_000_000_000
+    for now in range(origin, origin + int(head_start_seconds * 1000), step):
+        for device in fleet:  # the fleet runs before detection starts
+            device.reading(now)
+    start = origin + int(head_start_seconds * 1000)
+    # Faults already under way when detection starts are not scored: a device that went
+    # silent before Spark ever heard from it cannot be reported offline.
+    in_progress = {d.active.fault_id for d in fleet if d.active is not None}
     end = start + int(minutes * 60_000)
     batch_ms = int(batch_seconds * 1000)
     faults, alerts = [], []
+    delayed: list[tuple[int, dict]] = []
 
     t = start
     while t < end:
         pending = defaultdict(list)
-        for now in range(t, min(t + batch_ms, end), step):
+        batch_end = t + batch_ms
+        for now in range(t, min(batch_end, end), step):
             for device in fleet:
                 r = device.reading(now)
-                if r is not None:
+                if r is None:
+                    continue
+                if r["fault"]:
+                    faults.append((r["device_id"], r["fault"], r["fault_id"], r["ts"]))
+                if rng.random() < late_fraction:
+                    delayed.append((now + rng.randint(2000, 15000), r))
+                else:
                     pending[r["device_id"]].append(r)
-                    if r["fault"]:
-                        faults.append((r["device_id"], r["fault"], r["fault_id"], r["ts"]))
-        batch_end = t + batch_ms
+        due = [r for at, r in delayed if at < batch_end]
+        delayed = [(at, r) for at, r in delayed if at >= batch_end]
+        for r in due:
+            pending[r["device_id"]].append(r)
         for device in fleet:
             did = device.device_id
             state = states[did]
@@ -87,6 +109,7 @@ def replay(
         t = batch_end
 
     fault_df = pd.DataFrame(faults, columns=["device_id", "kind", "fault_id", "first_ms"])
+    fault_df = fault_df[~fault_df["fault_id"].isin(in_progress)]
     alert_df = pd.DataFrame(alerts)
     if alert_df.empty:
         alert_df = pd.DataFrame(columns=["device_id", "kind", "fault", "fault_id", "event_ms"])

@@ -71,6 +71,15 @@ def test_sorts_out_of_order_rows():
     assert DeviceDetector.from_json(state.value[0]).last_seen_ms == 99 * 200
 
 
+def test_late_rows_in_a_later_batch_are_skipped():
+    fn = make_detect_fn(DetectorParams(), offline_after_ms=30_000)
+    state = FakeState()
+    call(fn, state, [readings(150)])
+    late = readings(1, start_ms=100 * 200)
+    late.loc[0, "temperature"] = 99.0  # would be a spike if it were processed
+    assert call(fn, state, [late]).empty
+
+
 def test_timeout_raises_offline_once():
     fn = make_detect_fn(DetectorParams(), offline_after_ms=30_000)
     state = FakeState()

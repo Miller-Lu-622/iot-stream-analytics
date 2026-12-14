@@ -49,3 +49,18 @@ def test_empty_inputs():
     result = evaluate(frame([], FAULT_COLS), frame([], ALERT_COLS))
     assert result["alerts"] == 0 and result["precision"] is None
     assert (result["per_kind"]["episodes"] == 0).all()
+
+
+def test_precision_window_and_extra_dropouts():
+    faults = frame([("d1", "spike", 1, 10_000)], FAULT_COLS)
+    later_dropout = frame([("d2", "dropout", 2, 400_000)], FAULT_COLS)  # came back after the window
+    alerts = frame(
+        [
+            ("d1", "zscore", "spike", 1, 10_000),
+            ("d1", "zscore", "", -1, 5_000_000),  # outside the window: not counted
+            ("d2", "offline", "", -1, 290_000),  # inside, matches a dropout outside the recall set
+        ],
+        ALERT_COLS,
+    )
+    result = evaluate(faults, alerts, precision_window=(0, 300_000), dropout_faults=later_dropout)
+    assert result["alerts"] == 2 and result["true_alerts"] == 2

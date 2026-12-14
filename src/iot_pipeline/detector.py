@@ -6,7 +6,9 @@ Each metric keeps two exponentially weighted averages and a noise estimate:
   is the EWMA (alpha 0.02) of the squared one-step residual ``value - fast``,
   which leaves out slow trends such as the daily cycle or a drift.
 * A reading whose residual is ``threshold`` noise standard deviations or more
-  is a ``zscore`` alert (a spike).
+  is a ``zscore`` alert (a spike). A run of outliers raises one alert; if it
+  lasts ``shift_after`` readings it is a change of level rather than a spike,
+  so ``fast`` re-syncs to it and the drift check below takes over.
 * ``slow`` (alpha 0.002) lags far behind. A drift is too gradual to show up as
   a spike, but it pulls ``fast`` away from ``slow``; when the gap reaches
   ``drift_threshold`` standard deviations a ``drift`` alert is raised, once
@@ -17,7 +19,8 @@ Each metric keeps two exponentially weighted averages and a noise estimate:
 
 Flagged or repeated values do not update anything, so faults don't teach the
 detector that they are normal. A shift that lasts ``relearn_after`` readings is
-accepted as the new normal.
+accepted as the new normal. That also covers a detector that started while a
+fault was in progress and learnt the faulty level.
 
 The detector is plain Python so it can be unit tested without Spark; the Spark
 job keeps one per device in streaming state (see ``stateful.py``).
@@ -41,6 +44,7 @@ class DetectorParams:
     slow_alpha: float = 0.002
     var_alpha: float = 0.02
     warmup: int = 100
+    shift_after: int = 10
     stuck_after: int = 25
     relearn_after: int = 600
     min_std: dict = field(default_factory=lambda: dict(DEFAULT_MIN_STD))
@@ -119,10 +123,11 @@ class DeviceDetector:
             s.fast, s.drifting, s.drift_run, s.flagged_run = value, False, 0, 0
             return found
         if abs(z) >= p.threshold:
-            found.append(Detection(metric, value, "zscore", z))
             s.flagged_run += 1
-            if s.flagged_run >= p.relearn_after:
-                self._reset(s)
+            if s.flagged_run == 1:
+                found.append(Detection(metric, value, "zscore", z))
+            if s.flagged_run >= p.shift_after:  # not a spike: the level has moved
+                s.fast, s.flagged_run = value, 0
             return found
         s.flagged_run = 0
         s.var = _ewma(s.var, residual * residual, p.var_alpha)

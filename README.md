@@ -8,10 +8,7 @@ and the pipeline's own health. One `docker compose up` starts all of it.
 The simulator labels every fault it injects, so detection quality is measured
 (precision, recall, detection delay), not just eyeballed.
 
-> **Status:** the detector, simulator and evaluation are tested and the
-> detection numbers below come from an offline replay. Live throughput and
-> latency figures and dashboard screenshots from the full Docker stack are
-> still to come.
+![Grafana dashboard](docs/dashboard.png)
 
 ```mermaid
 flowchart LR
@@ -35,7 +32,7 @@ flowchart LR
 |---|---|
 | Ingest | Kafka 4 (KRaft, no ZooKeeper), readings keyed by device id so each device's readings stay ordered within a partition. A share of readings arrives 2-15 s late. |
 | Aggregation | 10 s event-time windows per device (avg/min/max of every metric) with a 30 s watermark, in `update` mode, upserted into InfluxDB. |
-| Anomaly detection | `applyInPandasWithState` keeps a detector per device in Spark's state store (RocksDB). Alerts go to InfluxDB and to a Kafka `alerts` topic. |
+| Anomaly detection | `applyInPandasWithState` keeps a detector per device in Spark's state store. Alerts go to InfluxDB and to a Kafka `alerts` topic. |
 | Offline devices | A processing-time timeout on the per-device state raises an `offline` alert when a device is quiet for 30 s. |
 | Self-monitoring | A `StreamingQueryListener` writes Spark's progress (rows/s, batch duration, state size) for every query; a third query records throughput and event-to-Spark latency per micro-batch. |
 | Dashboard | Grafana, provisioned from files: throughput, latency, per-site temperature, alerts by kind, and an alert log next to the ground truth. |
@@ -48,14 +45,16 @@ average, which keeps slow trends such as the daily cycle out of the noise.
 
 | Alert | Rule | Catches |
 |---|---|---|
-| `zscore` | residual ≥ 5 noise standard deviations | spikes |
+| `zscore` | residual ≥ 5 noise standard deviations; a run of outliers raises one alert | spikes |
 | `drift` | fast and slow averages ≥ 4 standard deviations apart, once per episode | slow calibration drift |
 | `stuck` | same value 25 times in a row | frozen sensors |
 | `offline` | no readings for 30 s | dropouts |
 
 Faulty values never update the baselines, so a fault can't teach the detector
-that it is normal; a shift that lasts 600 readings (2 minutes) is accepted as
-the new level. The detector is plain Python (`src/iot_pipeline/detector.py`),
+that it is normal. If outliers last 10 readings it is a change of level, not a
+spike: the detector re-syncs and the drift rule takes over, and a level that
+lasts 2 minutes is accepted as the new normal. Readings that arrive out of order
+are left out of detection (the windowed aggregates still count them). The detector is plain Python (`src/iot_pipeline/detector.py`),
 so it is unit tested and can be replayed without Kafka or Spark.
 
 ## Run it
@@ -94,26 +93,51 @@ InfluxDB data and Spark checkpoints.
 
 ## Results
 
-### Detection quality (offline replay)
+Measured on a laptop (Apple silicon, Docker VM with 4 CPUs and 6 GB), 200
+devices at 5 Hz = 1,000 readings/s, after a few minutes of warm-up, 5-minute
+window, using `make report`:
 
-`python -m iot_pipeline.replay --devices 60 --minutes 30` runs the same
-simulator and per-device state function in simulated time, 2 s micro-batches,
-540,000 readings:
+| | |
+|---|---|
+| Readings processed | 973/s (all of them; the shortfall from 1,000 is the window edges) |
+| Event-to-Spark latency | p50 3.1 s, p95 5.3 s, worst batch p99 6.7 s |
+| Alert latency (event to InfluxDB) | median 4.6 s, max 6.2 s |
+| Spark batch duration (p95) | 1.8-2.1 s against 5-10 s triggers |
+| Spark capacity per query | 3,800-6,000 rows/s, about 4-6x the load |
 
-| Fault | Episodes | Caught | Recall | Median delay |
+| Fault | Episodes | Caught | Recall | Median delay (event time) |
 |---|---|---|---|---|
-| spike | 92 | 90 | 97.8% | 0 s |
-| drift | 61 | 59 | 96.7% | 18.8 s |
-| stuck | 60 | 60 | 100% | 5 s |
-| dropout | 38 | 38 | 100% | - |
+| spike | 49 | 49 | 100% | 0 s |
+| drift | 31 | 31 | 100% | 15 s |
+| stuck | 20 | 20 | 100% | 5 s |
+| dropout | 24 | 24 | 100% | - |
 
-251 alerts, 247 true, 4 false: **precision 98.4%**, about one false alert per
-135,000 readings. A smaller version of this replay runs in CI as a regression
-test.
+127 alerts, 125 true: **precision 98.4%**.
 
-### Live pipeline
+The same detector replayed offline (`python -m iot_pipeline.replay --devices 60
+--minutes 30`, 540,000 readings, late readings and a mid-stream start included)
+gives 98-100% recall per fault kind and 97.7% precision. A shorter replay runs
+in CI as a regression test.
 
-_To be filled in from `make report` runs at increasing load._
+### What running it for real taught me
+
+The unit tests and the first replay all passed, and the first live run still
+went wrong in three ways:
+
+1. **Spark fell behind.** With 1 s triggers each of the three queries started a
+   micro-batch every second and the fixed cost per batch used up all 4 cores
+   (576 of 1,000 readings/s processed). Batch duration vs trigger interval in
+   the progress metrics showed it directly. 5-10 s triggers fixed it with room
+   to spare.
+2. **Detection was much worse live (34% precision).** The detector started
+   while some devices were already mid-fault, learnt the faulty level as
+   normal, then flagged every normal reading afterwards. The fix (one alert per
+   outlier run, then re-sync) is general, and the replay now starts
+   mid-stream and delivers late readings so it would catch this.
+3. **The clock jumped.** The Docker VM had two time sources (NTP and the
+   host's clock, 37 s apart) taking turns, so event timestamps jumped back and
+   forth. It showed up as 42 s latency spikes and fault episodes lasting longer
+   than their readings allowed. Event-time pipelines need one steady clock.
 
 ## Layout
 
@@ -147,7 +171,9 @@ images.
 
 - **Three queries on one topic** rather than one query with several sinks:
   each has its own trigger interval and checkpoint, so a slow InfluxDB write for
-  aggregates cannot hold back alerts.
+  aggregates cannot hold back alerts. Triggers are 5 s (pipeline, anomalies) and
+  10 s (aggregates); shorter ones cost more in per-batch overhead than they save
+  in latency at this load.
 - **InfluxDB writes happen on the driver** in `foreachBatch`. Aggregates and
   alerts are small after Spark has reduced them, and it keeps the InfluxDB client
   out of the executors. Raw readings are not stored.

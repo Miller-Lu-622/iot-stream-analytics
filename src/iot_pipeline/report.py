@@ -3,8 +3,13 @@
     python -m iot_pipeline.report --minutes 5 [--out results.md]
 
 Run it after the pipeline has warmed up (a minute or two), so the window does
-not include Spark start-up or detector warm-up. Fault episodes that began in the last 30 s are left out of
-recall, since their alerts may not have been written yet.
+not include Spark start-up or detector warm-up.
+
+Recall counts fault episodes that started inside the window (not in its last
+30 s, whose alerts may not be written yet), and looks a few minutes past the
+window's start for their history and alerts, so an episode that began just
+before the window is neither cut short nor counted. Precision counts the
+alerts raised inside the window.
 """
 from __future__ import annotations
 
@@ -17,6 +22,8 @@ from influxdb_client import InfluxDBClient
 
 from iot_pipeline.config import StreamConfig
 from iot_pipeline.evaluation import evaluate
+
+LOOKBACK_MS = 5 * 60_000
 
 
 def _iso(ms: int) -> str:
@@ -47,8 +54,9 @@ def build_report(cfg: StreamConfig, minutes: float, label: str) -> str:
         pipe = query(client, cfg, "pipeline", start_ms, stop_ms)
         progress = query(client, cfg, "spark_progress", start_ms, stop_ms)
         alert_lat = query(client, cfg, "alert_latency", start_ms, stop_ms)
-        faults = query(client, cfg, "faults", start_ms, stop_ms)
-        anomalies = query(client, cfg, "anomalies", start_ms, stop_ms)
+        lookback_ms = start_ms - LOOKBACK_MS
+        faults = query(client, cfg, "faults", lookback_ms, stop_ms)
+        anomalies = query(client, cfg, "anomalies", lookback_ms, stop_ms)
 
     seconds = (stop_ms - start_ms) / 1000
     out = [f"### {label}", "", f"Window: {_iso(start_ms)} to {_iso(stop_ms)} ({seconds:.0f} s)", ""]
@@ -71,9 +79,13 @@ def build_report(cfg: StreamConfig, minutes: float, label: str) -> str:
             out.append(f"| Spark `{name}`: batch duration p95 | {rows['batch_ms'].quantile(0.95):,.0f} ms |")
     out.append("")
 
+    seen_faults = None
     if not faults.empty:
         faults = faults.rename(columns={"time_ms": "first_ms"})
-        faults = faults[faults["first_ms"] < stop_ms - 30_000]
+        seen_faults = faults[["device_id", "kind", "fault_id", "first_ms"]]
+        starts = faults.groupby("fault_id")["first_ms"].min()
+        keep = starts[(starts >= start_ms) & (starts < stop_ms - 30_000)].index
+        faults = faults[faults["fault_id"].isin(keep)]
     anomalies = anomalies.rename(columns={"time_ms": "event_ms"}) if not anomalies.empty else anomalies
     if not anomalies.empty:
         anomalies["fault"] = anomalies.get("fault", pd.Series(dtype=str)).fillna("")
@@ -81,6 +93,8 @@ def build_report(cfg: StreamConfig, minutes: float, label: str) -> str:
     result = evaluate(
         faults[["device_id", "kind", "fault_id", "first_ms"]] if not faults.empty else pd.DataFrame(),
         anomalies[["device_id", "kind", "fault", "fault_id", "event_ms"]] if not anomalies.empty else pd.DataFrame(),
+        precision_window=(start_ms, stop_ms),
+        dropout_faults=seen_faults,
     )
     out += ["| Fault | Episodes | Caught | Recall | Median delay |", "|---|---|---|---|---|"]
     for r in result["per_kind"].itertuples(index=False):

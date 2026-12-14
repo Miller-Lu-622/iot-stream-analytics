@@ -39,7 +39,12 @@ def evaluate(
     anomalies: pd.DataFrame,
     *,
     dropout_lookback_ms: int = 180_000,
+    precision_window: tuple[int, int] | None = None,
+    dropout_faults: pd.DataFrame | None = None,
 ) -> dict:
+    """Recall over the episodes in ``faults``; precision over all alerts, or only
+    those with ``event_ms`` inside ``precision_window`` when it is given."""
+    all_faults = faults if dropout_faults is None else pd.concat([faults, dropout_faults])
     episodes = episodes_from_faults(faults)
     anomalies = anomalies.copy()
     if anomalies.empty:
@@ -76,9 +81,15 @@ def evaluate(
             }
         )
 
+    if precision_window is not None:
+        lo, hi = precision_window
+        point = point[(point["event_ms"] >= lo) & (point["event_ms"] <= hi)]
+        offline = offline[(offline["event_ms"] >= lo) & (offline["event_ms"] <= hi)]
+    # Offline alerts are matched against every dropout seen, including ones outside the recall set.
+    all_episodes = episodes_from_faults(all_faults)
     true_point = int((point["fault"].fillna("") != "").sum())
-    true_offline = int(_dropout_match(offline, episodes, dropout_lookback_ms).sum()) if len(offline) else 0
-    alerts = len(anomalies)
+    true_offline = int(_dropout_match(offline, all_episodes, dropout_lookback_ms).sum()) if len(offline) else 0
+    alerts = len(point) + len(offline)
     true_alerts = true_point + true_offline
     return {
         "per_kind": pd.DataFrame(rows),

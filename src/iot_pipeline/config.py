@@ -24,10 +24,10 @@ class StreamConfig:
     window: str = _env("WINDOW", "10 seconds")
     watermark: str = _env("WATERMARK", "30 seconds")
     max_offsets_per_trigger: int = int(_env("MAX_OFFSETS_PER_TRIGGER", "500000"))
-    shuffle_partitions: int = int(_env("SHUFFLE_PARTITIONS", "8"))
-    trigger_pipeline: str = _env("TRIGGER_PIPELINE", "1 second")
-    trigger_anomalies: str = _env("TRIGGER_ANOMALIES", "2 seconds")
-    trigger_aggregates: str = _env("TRIGGER_AGGREGATES", "5 seconds")
+    shuffle_partitions: int = int(_env("SHUFFLE_PARTITIONS", "4"))
+    trigger_pipeline: str = _env("TRIGGER_PIPELINE", "5 seconds")
+    trigger_anomalies: str = _env("TRIGGER_ANOMALIES", "5 seconds")
+    trigger_aggregates: str = _env("TRIGGER_AGGREGATES", "10 seconds")
     offline_after_ms: int = int(float(_env("OFFLINE_AFTER_SECONDS", "30")) * 1000)
 
     @staticmethod

@@ -17,7 +17,7 @@ COPY src/iot_pipeline /opt/app/iot_pipeline
 COPY docker/run_stream.py /opt/app/run_stream.py
 RUN mkdir -p /checkpoints && chown -R spark:spark /checkpoints
 
-ENV PYTHONPATH=/opt/app PYSPARK_PYTHON=python3
+ENV PYTHONPATH=/opt/app PYSPARK_PYTHON=python3 PYTHONWARNINGS=ignore::FutureWarning
 WORKDIR /opt/app
 USER spark
 
