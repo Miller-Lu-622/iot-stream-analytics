@@ -21,7 +21,8 @@ behind its trigger, device clocks that are off, a high share of late readings,
 and many devices at one site going offline together, which is rolled up to one
 ``site_outage`` alert (the per-device ``offline`` alerts that follow are kept
 in InfluxDB but not sent to the alerts topic). They are written to InfluxDB as
-``ops_alerts``.
+``ops_alerts``. A driver thread also records executor and worker metrics
+(``spark_metrics.py``) and raises ``worker_down`` / ``task_failures``.
 
     spark-submit run_stream.py
 """
@@ -38,10 +39,11 @@ from pyspark.sql.streaming import StreamingQueryListener
 from pyspark.sql.streaming.state import GroupStateTimeout
 
 from iot_pipeline import METRICS
-from iot_pipeline.checks import OpsAlert, SiteRollup, StreamChecks
+from iot_pipeline.checks import ClusterChecks, OpsAlert, SiteRollup, StreamChecks
 from iot_pipeline.config import StreamConfig
 from iot_pipeline.influx import InfluxSink
 from iot_pipeline.lineproto import to_line
+from iot_pipeline.spark_metrics import MetricsPoller
 from iot_pipeline.stateful import ANOMALY_SCHEMA, INPUT_COLUMNS, STATE_SCHEMA, make_detect_fn
 
 log = logging.getLogger("stream_job")
@@ -145,6 +147,19 @@ def main() -> None:
     stream_checks = StreamChecks(rules, cfg.trigger_ms())
     sites = SiteRollup(rules)  # driver-side state: shared by the anomalies and pipeline queries
     spark.streams.addListener(ProgressToInflux(sink, stream_checks))
+
+    sc = spark.sparkContext
+    master_ui = cfg.master_ui or (
+        f"http://{sc.master.split('//', 1)[1].split(':')[0]}:8080" if sc.master.startswith("spark://") else None
+    )
+    MetricsPoller(
+        sc.applicationId,
+        sc.uiWebUrl or "http://localhost:4040",
+        master_ui,
+        ClusterChecks(rules),
+        lambda lines, alerts: sink.write(lines + ops_lines(alerts)),
+        every_s=cfg.metrics_every_s,
+    ).start()
 
     def publish_site_alerts(alerts: list[OpsAlert]) -> None:
         site_alerts = [a for a in alerts if a.check == "site_outage"]
@@ -326,8 +341,8 @@ def main() -> None:
             .start()
         )
 
-    if cfg.raw_path:
-        (
+    def start_raw():
+        return (
             readings.withColumn("date", F.date_format("event_time", "yyyy-MM-dd"))
             .withColumn("hour", F.hour("event_time"))
             .drop("event_time")
@@ -340,12 +355,41 @@ def main() -> None:
             .trigger(processingTime=cfg.trigger_raw)
             .start()
         )
-    start(readings, "pipeline", write_pipeline, "append", cfg.trigger_pipeline)
-    start(anomalies, "anomalies", write_anomalies, "append", cfg.trigger_anomalies)
-    start(windowed, "aggregates", write_aggregates, "update", cfg.trigger_aggregates)
-    log.info("streaming queries started")
-    spark.streams.awaitAnyTermination()
 
+    starters = {
+        "pipeline": lambda: start(readings, "pipeline", write_pipeline, "append", cfg.trigger_pipeline),
+        "anomalies": lambda: start(anomalies, "anomalies", write_anomalies, "append", cfg.trigger_anomalies),
+        "aggregates": lambda: start(windowed, "aggregates", write_aggregates, "update", cfg.trigger_aggregates),
+    }
+    if cfg.raw_path:
+        starters["raw_to_hdfs"] = start_raw
+    running = {name: begin() for name, begin in starters.items()}
+    log.info("streaming queries started")
+    supervise(spark, running, starters, sink)
+
+
+def supervise(spark: SparkSession, running: dict, starters: dict, sink: InfluxSink, max_restarts: int = 10) -> None:
+    """Restart a failed query from its checkpoint instead of taking the whole
+    driver down with it, so one query's failure (an executor lost mid-shuffle,
+    say) doesn't stop the others. Gives up, and lets the container restart the
+    driver, after ``max_restarts`` restarts of one query."""
+    restarts = dict.fromkeys(running, 0)
+    while True:
+        spark.streams.awaitAnyTermination()
+        spark.streams.resetTerminated()
+        for name, query in list(running.items()):
+            if query.isActive:
+                continue
+            error = query.exception()
+            restarts[name] += 1
+            now_ms = int(time.time() * 1000)
+            log.error("query %s stopped (%s); restart %d from its checkpoint", name, error, restarts[name])
+            sink.write(ops_lines([OpsAlert("query_restarted", name, "firing", float(restarts[name]), 0.0, now_ms,
+                                           f"{name} failed and was restarted ({restarts[name]} so far)")]))
+            if restarts[name] > max_restarts:
+                raise RuntimeError(f"query {name} keeps failing") from None
+            time.sleep(min(30, 5 * restarts[name]))
+            running[name] = starters[name]()
 
 if __name__ == "__main__":
     main()

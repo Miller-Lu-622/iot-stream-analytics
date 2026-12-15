@@ -1,5 +1,24 @@
 name: iot-stream
 
+# One image for the Spark master, workers and both drivers: the workers' executors
+# need the same Python packages and the iot_pipeline code as the drivers.
+x-spark-image: &spark-image
+  build:
+    context: .
+    dockerfile: docker/spark.Dockerfile
+  image: iot-stream-spark:latest
+
+x-spark-worker: &spark-worker
+  <<: *spark-image
+  depends_on:
+    spark-master:
+      condition: service_healthy
+  environment:
+    HADOOP_USER_NAME: spark
+    SPARK_WORKER_DIR: /tmp/spark-worker
+    SPARK_DAEMON_MEMORY: 256m  # the worker daemon itself; executors get their own memory
+  restart: unless-stopped
+
 x-influx-env: &influx-env
   INFLUX_URL: http://influxdb:8086
   INFLUX_TOKEN: ${INFLUX_TOKEN:-local-dev-token}
@@ -24,6 +43,7 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
       KAFKA_LOG_RETENTION_HOURS: 6
+      KAFKA_HEAP_OPTS: -Xms384m -Xmx384m  # the default 1 GB heap is more than this load needs
     ports:
       - "29092:29092"
     healthcheck:
@@ -55,6 +75,8 @@ services:
     image: iot-stream-hadoop:3.4.1
     hostname: namenode
     command: ["namenode"]
+    environment:
+      HADOOP_HEAPSIZE_MAX: 256m
     ports:
       - "9870:9870"
     volumes:
@@ -73,6 +95,8 @@ services:
     image: iot-stream-hadoop:3.4.1
     hostname: datanode
     command: ["datanode"]
+    environment:
+      HADOOP_HEAPSIZE_MAX: 256m
     volumes:
       - hdfs-data:/data
     depends_on:
@@ -136,11 +160,50 @@ services:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
 
+  spark-master:
+    <<: *spark-image
+    hostname: spark-master
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master",
+              "--host", "spark-master", "--port", "7077", "--webui-port", "8080"]
+    environment:
+      SPARK_DAEMON_MEMORY: 256m
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('spark-master', 7077), 2)"]
+      interval: 5s
+      retries: 30
+    restart: unless-stopped
+
+  spark-worker-1:
+    <<: *spark-worker
+    hostname: spark-worker-1
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker",
+              "--cores", "3", "--memory", "2g", "--webui-port", "8081", "spark://spark-master:7077"]
+    ports:
+      - "8081:8081"
+
+  spark-worker-2:
+    <<: *spark-worker
+    hostname: spark-worker-2
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker",
+              "--cores", "3", "--memory", "2g", "--webui-port", "8082", "spark://spark-master:7077"]
+    ports:
+      - "8082:8082"
+
   spark:
-    build:
-      context: .
-      dockerfile: docker/spark.Dockerfile
+    <<: *spark-image
+    hostname: spark
+    # The streaming driver. Executors run on the workers: up to 4 cores in 2 executors.
+    command: ["/opt/spark/bin/spark-submit", "--master", "${SPARK_MASTER:-spark://spark-master:7077}",
+              "--deploy-mode", "client", "--driver-memory", "768m",
+              "--executor-memory", "512m", "--executor-cores", "2", "--total-executor-cores", "4",
+              "--conf", "spark.driver.host=spark", "--conf", "spark.driver.bindAddress=0.0.0.0",
+              "--conf", "spark.executorEnv.HADOOP_USER_NAME=spark",
+              "/opt/app/run_stream.py"]
     depends_on:
+      spark-master:
+        condition: service_healthy
       kafka-init:
         condition: service_completed_successfully
       influxdb:
@@ -160,12 +223,19 @@ services:
     restart: unless-stopped
 
   batch:
-    build:
-      context: .
-      dockerfile: docker/spark.Dockerfile
-    command: ["/opt/spark/bin/spark-submit", "--master", "local[2]", "--driver-memory", "1g",
-              "--conf", "spark.ui.port=4041", "/opt/app/run_batch.py"]
+    <<: *spark-image
+    hostname: batch
+    # The per-minute batch driver: one 1-core executor. It is busy a few seconds a minute,
+    # so it shares a worker with one of the stream's two 2-core executors (3 cores per worker).
+    command: ["/opt/spark/bin/spark-submit", "--master", "${SPARK_MASTER:-spark://spark-master:7077}",
+              "--deploy-mode", "client", "--driver-memory", "512m",
+              "--executor-memory", "512m", "--executor-cores", "1", "--total-executor-cores", "1",
+              "--conf", "spark.driver.host=batch", "--conf", "spark.driver.bindAddress=0.0.0.0",
+              "--conf", "spark.executorEnv.HADOOP_USER_NAME=spark", "--conf", "spark.ui.port=4041",
+              "/opt/app/run_batch.py"]
     depends_on:
+      spark-master:
+        condition: service_healthy
       hdfs-init:
         condition: service_completed_successfully
       influxdb:

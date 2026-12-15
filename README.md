@@ -5,7 +5,9 @@ A real-time sensor analytics pipeline: simulated IoT devices publish to **Kafka*
 device, results land in **InfluxDB**, and **Grafana** shows the fleet, the alerts
 and the pipeline's own health. Every raw reading is also archived to **HDFS** as
 Parquet, where a **Spark batch job** checks each minute of data independently of
-the stream. One `docker compose up` starts all of it.
+the stream. Both Spark jobs run on a small **Spark standalone cluster** (a
+master and two workers), so executors, shuffles and lost workers are real. One
+`docker compose up` starts all of it.
 
 The simulator labels every fault it injects, so detection quality is measured
 (precision, recall, detection delay), not just eyeballed.
@@ -16,7 +18,7 @@ The simulator labels every fault it injects, so detection quality is measured
 flowchart LR
     sim["Device simulator<br/>200 devices x 5 Hz<br/>labelled faults"] -->|sensor-readings| kafka[(Kafka)]
     kafka --> agg & det & pipe
-    subgraph spark [Spark Structured Streaming]
+    subgraph spark [Spark Structured Streaming on a standalone cluster: 1 master, 2 workers]
         agg["10 s windows<br/>watermark 30 s"]
         det["per-device state<br/>applyInPandasWithState"]
         pipe["throughput and<br/>latency per batch"]
@@ -45,6 +47,7 @@ flowchart LR
 | Raw archive | A fourth streaming query writes every reading (with its Kafka partition and offset) to HDFS as Parquet, partitioned by event date and hour, every 30 s. Spark checkpoints live on HDFS too. |
 | Batch layer | A separate Spark job wakes every minute, finds the minutes that are complete (event time at least 2 minutes old), reads only the matching hour partitions and writes a per-site report for each minute: readings, devices, completeness against the expected rate, late readings and duplicates. |
 | Pipeline checks | The pipeline watches itself: a query whose batches take longer than its trigger, device clocks that are off, a high share of late readings, sites sending too little data (batch layer), and whole sites going offline. Many `offline` alerts from one site are rolled up into one `site_outage` alert. See [Pipeline checks](#pipeline-checks). |
+| Spark cluster | A standalone master and two workers (3 cores each). The stream job gets two 2-core executors, one per worker; the batch job one 1-core executor. State and checkpoints are on HDFS, so any executor can pick up any partition. A driver thread reads Spark's REST API every 30 s for executor memory, GC share and failed tasks, and the master's status for live workers. A query that fails is restarted from its checkpoint by the driver; the others keep running. |
 | Dashboard | Grafana, provisioned from files: throughput, latency, per-site temperature, alerts by kind, an alert log next to the ground truth, and the batch layer (stream vs batch counts, completeness, batch lag). |
 
 ### Detection
@@ -81,6 +84,9 @@ written to InfluxDB as `ops_alerts` and shown in their own dashboard row
 | `late_data` | more than 5% of readings arrive over 2 s after their event time, 2 batches in a row | pipeline query |
 | `low_completeness` | a site delivered under 80% of the readings its devices should have sent in a minute | batch job on HDFS |
 | `site_outage` | within 60 s, at least 5 devices and 30% of a site's devices went offline | anomalies query |
+| `worker_down` | fewer live Spark workers than in the last 10 minutes | master status, every 30 s |
+| `task_failures` | Spark tasks failed since the last look | executor metrics, every 30 s |
+| `query_restarted` | a streaming query failed and the driver restarted it from its checkpoint | stream driver |
 
 Every check fires once and resolves once instead of repeating every batch.
 While a site outage is open, the per-device `offline` alerts that follow are
@@ -105,6 +111,7 @@ make up          # or: docker compose up -d --build
 |---|---|
 | Grafana | http://localhost:3000 (dashboard opens by default; admin/admin to edit) |
 | Spark UI | http://localhost:4040 (stream), http://localhost:4041 (batch) |
+| Spark master / workers | http://localhost:8080, :8081, :8082 |
 | HDFS NameNode UI | http://localhost:9870 |
 | InfluxDB | http://localhost:8086 (admin / local-dev-password) |
 | Kafka from the host | `localhost:29092` |
@@ -138,7 +145,7 @@ InfluxDB data, HDFS and Spark checkpoints.
 ## Results
 
 Measured on a laptop (Apple silicon, Docker VM with 4 CPUs and 7 GB), 200
-devices at 5 Hz = 1,000 readings/s, with the HDFS archive, the batch job and
+devices at 5 Hz = 1,000 readings/s, Spark in local mode (one process), with the HDFS archive, the batch job and
 the pipeline checks all running, a 20-minute window after warm-up, using
 `make report`:
 
@@ -169,10 +176,19 @@ The same detector replayed offline (`python -m iot_pipeline.replay --devices 60
 gives 98-100% recall per fault kind and 97.7% precision. A shorter replay runs
 in CI as a regression test.
 
-With HDFS and the batch job running as well, the stream numbers stay the same
-(p95 latency about 5.8 s), and each per-minute batch run takes about 3.7 s. The
-batch counts match the stream counts minute for minute, and per-site
-completeness is 90-100% (the gaps are the simulated dropouts).
+Each per-minute batch run over HDFS takes about 4 s. The batch counts match
+the stream counts minute for minute, and per-site completeness is 90-100%
+outside outages (the gaps are the simulated dropouts).
+
+On the Spark cluster (same load, 20 minutes, 0 executors lost): recall
+98.5-100% per fault kind, precision 96.9%, event-to-Spark p95 6.5 s, alert
+latency median 5.3 s.
+
+**Losing a worker.** With the stream running, one of the two workers was
+killed for 2.5 minutes. Its executors were gone at once; `worker_down` fired
+22 s later. The stream kept going on the other worker's executor (2 cores
+instead of 4) with p95 latency unchanged at 6.3 s and every fault kind still
+caught, and got its 4 cores back when the worker returned.
 
 ### What running it for real taught me
 
@@ -202,6 +218,13 @@ went wrong in three ways:
    them with the level from before the gap: a burst of false drift alerts
    (precision fell to 94.5%). After a silence of over 30 s the detector now
    takes the first value back as the level and keeps its noise estimate.
+6. **The first cluster run ran out of memory.** Moving to a master, two
+   workers and four executors added about 1 GB, and the 7 GB VM's kernel
+   killed executors 15 times in 20 minutes. Each lost executor took its shuffle
+   files with it, the next stage failed to fetch them, a query failed, and
+   the whole driver exited and restarted, so every query stalled for minutes.
+   Two fixes: an explicit heap for every JVM (above), and a driver that
+   restarts only the failed query from its checkpoint.
 
 ## Layout
 
@@ -219,6 +242,7 @@ src/iot_pipeline/
   schedule.py     which minutes the batch job should process
   batch_job.py    per-minute batch job over the HDFS archive
   checks.py       checks on the pipeline itself, site roll-up
+  spark_metrics.py executor and worker metrics from Spark's REST API
 docker/           Spark, simulator and Hadoop images
 hadoop/           HDFS configuration
 grafana/          provisioned data source and dashboard
@@ -263,8 +287,16 @@ images.
 - **Exactly-once** holds for Spark state (checkpointed); the InfluxDB sink is
   idempotent, and the Kafka alert sink is at-least-once, so a consumer should
   de-duplicate on `(device_id, event_ms, kind, metric)`.
-- **Local mode** (`local[*]`) keeps the demo to one machine. The job has no
-  local assumptions, so it runs on a cluster by changing `--master`.
+- **A cluster on one laptop is not faster.** Both workers share the same 4
+  CPUs, and executors now exchange shuffle data over the network, so batches
+  take about 1.5x as long as in local mode. The cluster is there for what it
+  makes real: executors on other machines, lost workers, and resource sharing
+  between two applications (`--total-executor-cores` keeps the batch job from
+  taking the stream's cores). `SPARK_MASTER=local[*]` still runs everything in
+  one process.
+- **Memory is budgeted**, because the whole stack has 7 GB: every JVM has an
+  explicit heap (Kafka 384 MB, HDFS daemons 256 MB, Spark daemons 256 MB,
+  executors 512 MB). Executors spend about 3% of task time in GC (9% at worst).
 
 ## License
 

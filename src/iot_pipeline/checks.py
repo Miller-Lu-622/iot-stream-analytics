@@ -3,6 +3,7 @@
 Device alerts say a sensor looks wrong. These checks say the *pipeline* (or a
 whole site) looks wrong, which needs a different person and a different fix:
 
+* ``query_restarted`` (raised by the stream job itself): a query failed and was restarted from its checkpoint.
 * ``query_lagging``: a streaming query's batch takes longer than its trigger
   interval (batch time / trigger interval > 1), so it cannot keep up and lag will grow.
 * ``clock_offset``: a device's readings reach Kafka much later (or earlier) than
@@ -14,6 +15,10 @@ whole site) looks wrong, which needs a different person and a different fix:
   and minute than its devices should have sent.
 * ``site_outage``: many devices at one site went offline together. One site
   alert replaces a flood of per-device ``offline`` alerts.
+* ``worker_down``: the Spark cluster has fewer live workers than it had
+  recently, so executors (and their cores) were lost.
+* ``task_failures``: Spark tasks failed since the last look (an executor
+  died, or a task hit an error and is being retried).
 
 Every check fires only after it has been bad a few times in a row and resolves
 only after it has been good as many times, and only those changes are reported,
@@ -44,6 +49,7 @@ class CheckRules:
     site_min_share: float = 0.3  # of the devices known on the site
     site_recovered_share: float = 0.8
     site_known_window_ms: int = 600_000  # a site's size = most devices seen at once in this window
+    workers_window_ms: int = 600_000  # expected workers = most seen alive in this window
 
 
 @dataclass(frozen=True)
@@ -239,3 +245,33 @@ class SiteRollup:
                                           event_ms, f"{name}: {len(devices)} of {s.known} devices offline"))
                     folded.update(d for d, _ in items)
         return fired, folded
+
+
+class ClusterChecks:
+    """Fed by ``spark_metrics.MetricsPoller`` every 30 s or so."""
+
+    def __init__(self, rules: CheckRules):
+        self.rules = rules
+        self._workers = Debouncer(1, 2)
+        self._failures = Debouncer(1, 2)
+        self._alive_seen: deque = deque()  # (ms, alive)
+
+    def workers(self, alive: int, ts_ms: int) -> list[OpsAlert]:
+        self._alive_seen.append((ts_ms, alive))
+        while self._alive_seen and self._alive_seen[0][0] < ts_ms - self.rules.workers_window_ms:
+            self._alive_seen.popleft()
+        expected = max(a for _, a in self._alive_seen)
+        change = self._workers.update("cluster", alive < expected)
+        if not change:
+            return []
+        msg = (f"{alive} of {expected} Spark workers alive" if change == "firing"
+               else f"all {alive} Spark workers alive again")
+        return [OpsAlert("worker_down", "cluster", change, float(alive), float(expected), ts_ms, msg)]
+
+    def task_failures(self, failed_since_last: int, ts_ms: int) -> list[OpsAlert]:
+        change = self._failures.update("cluster", failed_since_last > 0)
+        if not change:
+            return []
+        msg = (f"{failed_since_last} Spark task(s) failed" if change == "firing"
+               else "no failed Spark tasks lately")
+        return [OpsAlert("task_failures", "cluster", change, float(failed_since_last), 0.0, ts_ms, msg)]

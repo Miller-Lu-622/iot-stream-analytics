@@ -32,6 +32,8 @@ class StreamConfig:
     offline_after_ms: int = int(float(_env("OFFLINE_AFTER_SECONDS", "30")) * 1000)
     raw_path: str = _env("RAW_PATH", "")  # e.g. hdfs://namenode:8020/iot/raw/readings; empty = don't archive
     trigger_raw: str = _env("TRIGGER_RAW", "30 seconds")
+    metrics_every_s: float = float(_env("SPARK_METRICS_SECONDS", "30"))
+    master_ui: str = _env("SPARK_MASTER_UI", "")  # default: port 8080 on the spark:// master's host
 
     def trigger_ms(self) -> dict[str, int]:
         return {
