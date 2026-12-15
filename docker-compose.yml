@@ -43,7 +43,7 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
       KAFKA_LOG_RETENTION_HOURS: 6
-      KAFKA_HEAP_OPTS: -Xms384m -Xmx384m  # the default 1 GB heap is more than this load needs
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx256m  # the default 1 GB heap is more than this load needs
     ports:
       - "29092:29092"
     healthcheck:
@@ -118,7 +118,7 @@ services:
         set -e
         until hdfs dfsadmin -report 2>/dev/null | grep -q "Live datanodes (1)"; do sleep 2; done
         hdfs dfsadmin -safemode wait
-        hdfs dfs -mkdir -p /iot/raw /iot/reports /iot/state /iot/checkpoints
+        hdfs dfs -mkdir -p /iot/raw /iot/reports /iot/state /iot/checkpoints /iot/landing /iot/landed
         hdfs dfs -chmod -R 777 /iot
         hdfs dfs -ls /iot
     restart: "no"
@@ -196,7 +196,7 @@ services:
     hostname: spark
     # The streaming driver. Executors run on the workers: up to 4 cores in 2 executors.
     command: ["/opt/spark/bin/spark-submit", "--master", "${SPARK_MASTER:-spark://spark-master:7077}",
-              "--deploy-mode", "client", "--driver-memory", "768m",
+              "--deploy-mode", "client", "--driver-memory", "512m",
               "--executor-memory", "512m", "--executor-cores", "2", "--total-executor-cores", "4",
               "--conf", "spark.driver.host=spark", "--conf", "spark.driver.bindAddress=0.0.0.0",
               "--conf", "spark.executorEnv.HADOOP_USER_NAME=spark",
@@ -217,6 +217,8 @@ services:
       Z_THRESHOLD: ${Z_THRESHOLD:-5.0}
       CHECKPOINT_DIR: hdfs://namenode:8020/iot/checkpoints
       RAW_PATH: hdfs://namenode:8020/iot/raw/readings
+      LANDING_PATH: hdfs://namenode:8020/iot/landing
+      LANDED_PATH: hdfs://namenode:8020/iot/landed
       HADOOP_USER_NAME: spark
     ports:
       - "4040:4040"
@@ -225,9 +227,10 @@ services:
   batch:
     <<: *spark-image
     hostname: batch
-    # The per-minute batch driver: one 1-core executor. It is busy a few seconds a minute,
-    # so it shares a worker with one of the stream's two 2-core executors (3 cores per worker).
-    command: ["/opt/spark/bin/spark-submit", "--master", "${SPARK_MASTER:-spark://spark-master:7077}",
+    # The per-minute batch job runs inside its own driver (local[1]): it is busy about 4 s a
+    # minute, which does not pay for an executor JVM in a 7 GB stack. BATCH_MASTER=spark://...
+    # sends it to the cluster instead (then give the workers the memory for a third executor).
+    command: ["/opt/spark/bin/spark-submit", "--master", "${BATCH_MASTER:-local[1]}",
               "--deploy-mode", "client", "--driver-memory", "512m",
               "--executor-memory", "512m", "--executor-cores", "1", "--total-executor-cores", "1",
               "--conf", "spark.driver.host=batch", "--conf", "spark.driver.bindAddress=0.0.0.0",
@@ -268,6 +271,7 @@ services:
       SITE_OUTAGE_EVERY_MINUTES: ${SITE_OUTAGE_EVERY_MINUTES:-10}
       CLOCK_OFFSET_DEVICES: ${CLOCK_OFFSET_DEVICES:-0}
       CLOCK_OFFSET_SECONDS: ${CLOCK_OFFSET_SECONDS:--40}
+      FILE_SITES: ${FILE_SITES:-site-06,site-07}
     restart: unless-stopped
 
 volumes:

@@ -84,6 +84,7 @@ class DeviceDetector:
         self.last_seen_ms: int | None = None
         self.site = ""
         self.device_type = ""
+        self.source = "kafka"  # or "file": readings delivered by a site gateway's files
         self.offline = False
 
     def after_gap(self) -> None:
@@ -180,6 +181,7 @@ class DeviceDetector:
                 "site": self.site,
                 "device_type": self.device_type,
                 "offline": self.offline,
+                "source": self.source,
             },
             separators=(",", ":"),
         )
@@ -193,4 +195,5 @@ class DeviceDetector:
         det.site = data["site"]
         det.device_type = data["device_type"]
         det.offline = data["offline"]
+        det.source = data.get("source", "kafka")
         return det

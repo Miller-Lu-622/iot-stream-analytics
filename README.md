@@ -1,6 +1,8 @@
 # IoT stream analytics
 
-A real-time sensor analytics pipeline: simulated IoT devices publish to **Kafka**,
+A real-time sensor analytics pipeline: simulated IoT devices publish to **Kafka**
+(or, at sites without a direct connection, a gateway uploads a file a minute to
+**HDFS**),
 **Spark Structured Streaming** aggregates the readings and detects anomalies per
 device, results land in **InfluxDB**, and **Grafana** shows the fleet, the alerts
 and the pipeline's own health. Every raw reading is also archived to **HDFS** as
@@ -17,6 +19,8 @@ The simulator labels every fault it injects, so detection quality is measured
 ```mermaid
 flowchart LR
     sim["Device simulator<br/>200 devices x 5 Hz<br/>labelled faults"] -->|sensor-readings| kafka[(Kafka)]
+    sim -->|"2 of 8 sites: gateway,<br/>1 file / minute (WebHDFS)"| landing[(HDFS landing)]
+    landing --> bridge["files_to_kafka<br/>Spark file stream"] --> kafka
     kafka --> agg & det & pipe
     subgraph spark [Spark Structured Streaming on a standalone cluster: 1 master, 2 workers]
         agg["10 s windows<br/>watermark 30 s"]
@@ -40,6 +44,7 @@ flowchart LR
 | Stage | How |
 |---|---|
 | Ingest | Kafka 4 (KRaft, no ZooKeeper), readings keyed by device id so each device's readings stay ordered within a partition. A share of readings arrives 2-15 s late. |
+| Gateway files | Two of the eight sites have no direct Kafka connection: a gateway on site uploads one JSON-lines file per minute to an HDFS landing directory through WebHDFS, writing a hidden temporary file and renaming it into place (atomic in HDFS) so Spark never reads half a file. One Spark file-stream query (`files_to_kafka`) publishes the readings to the same Kafka topic, tagged `source=file`, and archives each file once read. Everything downstream reads Kafka only. |
 | Aggregation | 10 s event-time windows per device (avg/min/max of every metric) with a 30 s watermark, in `update` mode, upserted into InfluxDB. |
 | Anomaly detection | `applyInPandasWithState` keeps a detector per device in Spark's state store. Alerts go to InfluxDB and to a Kafka `alerts` topic. |
 | Offline devices | A processing-time timeout on the per-device state raises an `offline` alert when a device is quiet for 30 s. |
@@ -47,7 +52,7 @@ flowchart LR
 | Raw archive | A fourth streaming query writes every reading (with its Kafka partition and offset) to HDFS as Parquet, partitioned by event date and hour, every 30 s. Spark checkpoints live on HDFS too. |
 | Batch layer | A separate Spark job wakes every minute, finds the minutes that are complete (event time at least 2 minutes old), reads only the matching hour partitions and writes a per-site report for each minute: readings, devices, completeness against the expected rate, late readings and duplicates. |
 | Pipeline checks | The pipeline watches itself: a query whose batches take longer than its trigger, device clocks that are off, a high share of late readings, sites sending too little data (batch layer), and whole sites going offline. Many `offline` alerts from one site are rolled up into one `site_outage` alert. See [Pipeline checks](#pipeline-checks). |
-| Spark cluster | A standalone master and two workers (3 cores each). The stream job gets two 2-core executors, one per worker; the batch job one 1-core executor. State and checkpoints are on HDFS, so any executor can pick up any partition. A driver thread reads Spark's REST API every 30 s for executor memory, GC share and failed tasks, and the master's status for live workers. A query that fails is restarted from its checkpoint by the driver; the others keep running. |
+| Spark cluster | A standalone master and two workers (3 cores each). The stream job gets two 2-core executors, one per worker. The per-minute batch job runs in its own driver (`local[1]`): it is busy about 4 s a minute, which does not pay for an executor JVM in a 7 GB stack (`BATCH_MASTER=spark://spark-master:7077` sends it to the cluster). State and checkpoints are on HDFS, so any executor can pick up any partition. A driver thread reads Spark's REST API every 30 s for executor memory, GC share and failed tasks, and the master's status for live workers. A query that fails is restarted from its checkpoint by the driver; the others keep running. |
 | Dashboard | Grafana, provisioned from files: throughput, latency, per-site temperature, alerts by kind, an alert log next to the ground truth, and the batch layer (stream vs batch counts, completeness, batch lag). |
 
 ### Detection
@@ -112,7 +117,7 @@ make up          # or: docker compose up -d --build
 | Grafana | http://localhost:3000 (dashboard opens by default; admin/admin to edit) |
 | Spark UI | http://localhost:4040 (stream), http://localhost:4041 (batch) |
 | Spark master / workers | http://localhost:8080, :8081, :8082 |
-| HDFS NameNode UI | http://localhost:9870 |
+| HDFS NameNode UI | http://localhost:9870 (gateway files: `/iot/landing`, then `/iot/landed`) |
 | InfluxDB | http://localhost:8086 (admin / local-dev-password) |
 | Kafka from the host | `localhost:29092` |
 
@@ -184,6 +189,15 @@ On the Spark cluster (same load, 20 minutes, 0 executors lost): recall
 98.5-100% per fault kind, precision 96.9%, event-to-Spark p95 6.5 s, alert
 latency median 5.3 s.
 
+**With gateway files** (2 of 8 sites, 25% of readings, cluster, 20 minutes,
+no executor or driver lost): recall 99.5-100% per fault kind, including
+dropouts at gateway sites, precision 97.5%. Devices on Kafka keep p95
+event-to-Spark latency at 6.5 s. Gateway readings wait 31 s on average for
+their file to be cut and uploaded and reach Spark after 47 s (p95 74 s); their
+alerts arrive after about 50 s. That is the price of a file a minute, and why
+the gateway path has its own watermark and offline rules. The laptop is near
+its limit here: the 7 GB VM runs with under 200 MB to spare.
+
 **Losing a worker.** With the stream running, one of the two workers was
 killed for 2.5 minutes. Its executors were gone at once; `worker_down` fired
 22 s later. The stream kept going on the other worker's executor (2 cores
@@ -225,6 +239,16 @@ went wrong in three ways:
    the whole driver exited and restarted, so every query stalled for minutes.
    Two fixes: an explicit heap for every JVM (above), and a driver that
    restarts only the failed query from its checkpoint.
+7. **Adding gateway files ran the VM out of memory again**, this time
+   killing the drivers. One aggregation query with a longer watermark
+   replaced the two per-source ones, and smaller driver and Kafka heaps
+   brought it back under budget.
+8. **A silence you can't time.** Gateway devices deliver a file a minute, so
+   "no data for 30 s" is normal for them, and with a 3-minute limit their
+   45-90 s dropouts went unnoticed (72% dropout recall). Their silences are
+   now read from the data itself: when the next file shows a gap of over 30 s
+   in event time, an `offline` alert is raised for the start of the gap, after
+   the fact but complete (98.7%).
 
 ## Layout
 
@@ -243,6 +267,7 @@ src/iot_pipeline/
   batch_job.py    per-minute batch job over the HDFS archive
   checks.py       checks on the pipeline itself, site roll-up
   spark_metrics.py executor and worker metrics from Spark's REST API
+  gateway.py      site gateways: a file a minute to HDFS through WebHDFS
 docker/           Spark, simulator and Hadoop images
 hadoop/           HDFS configuration
 grafana/          provisioned data source and dashboard
@@ -272,6 +297,21 @@ images.
 - **InfluxDB writes happen on the driver** in `foreachBatch`. Aggregates and
   alerts are small after Spark has reduced them, and it keeps the InfluxDB client
   out of the executors. Raw readings go to HDFS, not InfluxDB.
+- **Files go into Kafka, not into every query.** Spark's file source can
+  archive files once a query has committed them, but if several queries read
+  the same directory, the first one to finish moves files the others have not
+  read yet. So one query reads the landing directory and republishes to Kafka,
+  and the existing queries stay as they were.
+- **Late by design is not late.** A gateway file holds up to a minute of
+  readings, so its readings reach Spark 30-75 s after their event time. The
+  window aggregation's watermark is 3 minutes when gateway files are on, so
+  they are not dropped as late. In update mode a watermark only decides how
+  long window state is kept, not when results come out, so the Kafka
+  readings' windows are not delayed; the cost is three minutes of window
+  state. (A first version ran a second aggregation query just for files; one
+  query with the longer watermark does the same for less memory and CPU.)
+  Gateway devices also get a 3-minute offline limit instead of 30 s, and the
+  clock and late-data checks only look at readings sent straight to Kafka.
 - **Batch over the archive, not over Kafka**: the batch job only trusts a
   minute once its event time is 2 minutes old (longer than the latest a reading
   arrives), reads only that hour's partitions, and overwrites the minute's
@@ -290,13 +330,12 @@ images.
 - **A cluster on one laptop is not faster.** Both workers share the same 4
   CPUs, and executors now exchange shuffle data over the network, so batches
   take about 1.5x as long as in local mode. The cluster is there for what it
-  makes real: executors on other machines, lost workers, and resource sharing
-  between two applications (`--total-executor-cores` keeps the batch job from
-  taking the stream's cores). `SPARK_MASTER=local[*]` still runs everything in
+  makes real: executors on other machines, lost workers, and resource limits per
+  application (`--total-executor-cores`). `SPARK_MASTER=local[*]` still runs everything in
   one process.
 - **Memory is budgeted**, because the whole stack has 7 GB: every JVM has an
-  explicit heap (Kafka 384 MB, HDFS daemons 256 MB, Spark daemons 256 MB,
-  executors 512 MB). Executors spend about 3% of task time in GC (9% at worst).
+  explicit heap (Kafka 256 MB, HDFS daemons 256 MB, Spark daemons 256 MB,
+  executors 512 MB), and the batch job runs without executors of its own. Executors spend about 3% of task time in GC (9% at worst).
 
 ## License
 

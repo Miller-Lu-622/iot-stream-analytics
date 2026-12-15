@@ -93,3 +93,32 @@ def test_timeout_raises_offline_once():
     call(fn, state, [readings(5, start_ms=100_000)])
     state.hasTimedOut = True
     assert list(call(fn, state, []).kind) == ["offline"]  # back online, then quiet again
+
+
+def test_file_devices_get_the_longer_quiet_limit():
+    fn = make_detect_fn(DetectorParams(), offline_after_ms=30_000, file_offline_after_ms=180_000)
+    kafka_state, file_state = FakeState(), FakeState()
+    call(fn, kafka_state, [readings(20)])
+    assert kafka_state.timeout == 30_000
+    from_files = readings(20).assign(source="file")
+    call(fn, file_state, [from_files])
+    assert file_state.timeout == 180_000
+    file_state.hasTimedOut = True
+    offline = call(fn, file_state, [])
+    assert list(offline["kind"]) == ["offline"] and list(offline["source"]) == ["file"]
+    assert offline.iloc[0]["score"] == 180.0
+
+
+def test_file_device_silence_is_reported_after_the_fact():
+    fn = make_detect_fn(DetectorParams(), offline_after_ms=30_000, file_offline_after_ms=180_000)
+    before = readings(50).assign(source="file")  # up to 9.8 s
+    after = readings(50, start_ms=70_000, seed=2).assign(source="file")  # 60 s of silence
+    state = FakeState()
+    call(fn, state, [before])
+    found = call(fn, state, [after])
+    offline = found[found["kind"] == "offline"]
+    assert list(offline["event_ms"]) == [9_800] and list(offline["source"]) == ["file"]
+    # the same gap on Kafka is left to the processing-time timeout
+    state = FakeState()
+    call(fn, state, [readings(50)])
+    assert (call(fn, state, [readings(50, start_ms=70_000, seed=2)])["kind"] != "offline").all()

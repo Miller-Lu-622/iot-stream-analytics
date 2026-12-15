@@ -32,6 +32,11 @@ class StreamConfig:
     offline_after_ms: int = int(float(_env("OFFLINE_AFTER_SECONDS", "30")) * 1000)
     raw_path: str = _env("RAW_PATH", "")  # e.g. hdfs://namenode:8020/iot/raw/readings; empty = don't archive
     trigger_raw: str = _env("TRIGGER_RAW", "30 seconds")
+    landing_path: str = _env("LANDING_PATH", "")  # gateway files, e.g. hdfs://namenode:8020/iot/landing
+    landed_path: str = _env("LANDED_PATH", "hdfs://namenode:8020/iot/landed")  # where read files are moved
+    trigger_files: str = _env("TRIGGER_FILES", "10 seconds")
+    file_watermark: str = _env("FILE_WATERMARK", "3 minutes")
+    file_offline_after_ms: int = int(float(_env("FILE_OFFLINE_AFTER_SECONDS", "180")) * 1000)
     metrics_every_s: float = float(_env("SPARK_METRICS_SECONDS", "30"))
     master_ui: str = _env("SPARK_MASTER_UI", "")  # default: port 8080 on the spark:// master's host
 
@@ -41,6 +46,7 @@ class StreamConfig:
             "anomalies": parse_interval(self.trigger_anomalies),
             "aggregates": parse_interval(self.trigger_aggregates),
             "raw_to_hdfs": parse_interval(self.trigger_raw),
+            "files_to_kafka": parse_interval(self.trigger_files),
         }
 
     @staticmethod
@@ -80,4 +86,7 @@ class SimulatorConfig:
     site_outage_every_minutes: float = float(_env("SITE_OUTAGE_EVERY_MINUTES", "10"))  # 0 = never
     clock_offset_devices: int = int(_env("CLOCK_OFFSET_DEVICES", "0"))
     clock_offset_seconds: float = float(_env("CLOCK_OFFSET_SECONDS", "-40"))  # negative = clock behind
+    file_sites: str = _env("FILE_SITES", "")  # comma-separated sites whose gateway uploads files to HDFS
+    webhdfs_url: str = _env("WEBHDFS_URL", "http://namenode:9870")
+    landing_dir: str = _env("LANDING_DIR", "/iot/landing")
     stats_every_s: float = float(_env("STATS_EVERY_SECONDS", "10"))

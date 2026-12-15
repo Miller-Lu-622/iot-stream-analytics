@@ -51,7 +51,7 @@ log = logging.getLogger("stream_job")
 READING_SCHEMA = (
     "device_id string, site string, device_type string, ts long, seq long, "
     + ", ".join(f"{m} double" for m in METRICS)
-    + ", fault string, fault_id long"
+    + ", fault string, fault_id long, source string, uploaded_ms long"
 )
 
 
@@ -126,7 +126,37 @@ def build_readings(spark: SparkSession, cfg: StreamConfig) -> DataFrame:
         )
         .select("r.*", "kafka_ts", "kafka_partition", "kafka_offset")
         .where(F.col("device_id").isNotNull() & F.col("ts").isNotNull())
+        .withColumn("source", F.coalesce(F.col("source"), F.lit("kafka")))
         .withColumn("event_time", F.expr("timestamp_millis(ts)"))
+    )
+
+
+def start_files_to_kafka(spark: SparkSession, cfg: StreamConfig):
+    """Gateway files from the HDFS landing directory into the readings topic.
+
+    One query reads the files and archives each one once it is committed, so
+    everything downstream reads Kafka only. (Several queries reading the same
+    directory with ``cleanSource`` would race: the first to finish would move
+    files the others have not read yet.)
+    """
+    files = (
+        spark.readStream.schema(READING_SCHEMA)
+        .option("maxFilesPerTrigger", 20)
+        .option("cleanSource", "archive")
+        .option("sourceArchiveDir", cfg.landed_path)
+        .json(cfg.landing_path)
+        .withColumn("source", F.lit("file"))
+        .withColumn("uploaded_ms", F.expr("unix_millis(_metadata.file_modification_time)"))
+    )
+    return (
+        files.select(F.col("device_id").alias("key"), F.to_json(F.struct(*files.columns)).alias("value"))
+        .writeStream.queryName("files_to_kafka")
+        .format("kafka")
+        .option("kafka.bootstrap.servers", cfg.kafka_bootstrap)
+        .option("topic", cfg.input_topic)
+        .option("checkpointLocation", f"{cfg.checkpoint_dir}/files_to_kafka")
+        .trigger(processingTime=cfg.trigger_files)
+        .start()
     )
 
 
@@ -183,13 +213,20 @@ def main() -> None:
     aggs = [F.count(F.lit(1)).alias("readings")]
     for m in METRICS:
         aggs += [F.avg(m).alias(f"{m}_avg"), F.min(m).alias(f"{m}_min"), F.max(m).alias(f"{m}_max")]
-    windowed = (
-        readings.withWatermark("event_time", cfg.watermark)
-        .groupBy(F.window("event_time", cfg.window), "site", "device_type", "device_id")
-        .agg(*aggs)
-        .withColumn("window_ms", F.expr("unix_millis(window.start)"))
-        .drop("window")
-    )
+    # Gateway readings reach Spark up to ~75 s after their event time, so with gateway
+    # files the watermark must cover that or they are dropped as late. In update mode the
+    # watermark only decides how long window state is kept, not when results come out, so
+    # the Kafka readings' windows are not delayed by it; the price is ~3 minutes of state.
+    watermark = cfg.file_watermark if cfg.landing_path else cfg.watermark
+
+    def windowed() -> DataFrame:
+        return (
+            readings.withWatermark("event_time", watermark)
+            .groupBy(F.window("event_time", cfg.window), "site", "device_type", "device_id")
+            .agg(*aggs)
+            .withColumn("window_ms", F.expr("unix_millis(window.start)"))
+            .drop("window")
+        )
 
     def write_aggregates(batch: DataFrame, batch_id: int) -> None:
         lines = []
@@ -205,7 +242,7 @@ def main() -> None:
         readings.select(*INPUT_COLUMNS)
         .groupBy("device_id")
         .applyInPandasWithState(
-            make_detect_fn(cfg.detector_params(), cfg.offline_after_ms),
+            make_detect_fn(cfg.detector_params(), cfg.offline_after_ms, cfg.file_offline_after_ms),
             outputStructType=ANOMALY_SCHEMA,
             stateStructType=STATE_SCHEMA,
             outputMode="append",
@@ -232,20 +269,22 @@ def main() -> None:
             )
             for r in rows
         ]
-        point_lags = sorted(written_ms - r["event_ms"] for r in rows if r["kind"] != "offline")
-        if point_lags:
-            lines.append(
-                to_line(
-                    "alert_latency",
-                    {},
-                    {
-                        "alerts": len(point_lags),
-                        "lat_p50_ms": float(point_lags[len(point_lags) // 2]),
-                        "lat_max_ms": float(point_lags[-1]),
-                    },
-                    written_ms,
+        for source in ("kafka", "file"):
+            point_lags = sorted(written_ms - r["event_ms"] for r in rows
+                                if r["kind"] != "offline" and r["source"] == source)
+            if point_lags:
+                lines.append(
+                    to_line(
+                        "alert_latency",
+                        {"source": source},
+                        {
+                            "alerts": len(point_lags),
+                            "lat_p50_ms": float(point_lags[len(point_lags) // 2]),
+                            "lat_max_ms": float(point_lags[-1]),
+                        },
+                        written_ms,
+                    )
                 )
-            )
         lines.append(to_line("alert_routing", {}, {"sent": len(to_send), "folded": len(rows) - len(to_send)},
                              written_ms))
         sink.write(lines + ops_lines(fired))
@@ -264,7 +303,7 @@ def main() -> None:
     # ---- 3. throughput, latency and ground truth -------------------------------
     def write_pipeline(batch: DataFrame, batch_id: int) -> None:
         batch = (
-            batch.select("device_id", "site", "ts", "kafka_ts", "fault", "fault_id")
+            batch.select("device_id", "site", "ts", "kafka_ts", "fault", "fault_id", "source", "uploaded_ms")
             .withColumn("offset_ms", F.expr("unix_millis(kafka_ts)") - F.col("ts"))
             .persist()
         )
@@ -273,44 +312,55 @@ def main() -> None:
             if n == 0:
                 return
             now_ms = int(time.time() * 1000)
-            stats = batch.agg(
-                F.percentile_approx(F.lit(now_ms) - F.col("ts"), [0.5, 0.95, 0.99], 1000).alias("q"),
-                F.max(F.lit(now_ms) - F.col("ts")).alias("mx"),
-                F.percentile_approx("offset_ms", [0.5, 0.95], 1000).alias("produce"),
-                F.avg(F.when(F.col("offset_ms") > rules.late_after_ms, 1.0).otherwise(0.0)).alias("late"),
-            ).first()
+            per_source = (
+                batch.groupBy("source")
+                .agg(
+                    F.count(F.lit(1)).alias("n"),
+                    F.percentile_approx(F.lit(now_ms) - F.col("ts"), [0.5, 0.95, 0.99], 1000).alias("q"),
+                    F.max(F.lit(now_ms) - F.col("ts")).alias("mx"),
+                    F.percentile_approx("offset_ms", [0.5, 0.95], 1000).alias("produce"),
+                    F.percentile_approx(F.col("uploaded_ms") - F.col("ts"), 0.5, 1000).alias("upload"),
+                    F.avg(F.when(F.col("offset_ms") > rules.late_after_ms, 1.0).otherwise(0.0)).alias("late"),
+                )
+                .collect()
+            )
             # One small row per device (a few hundred) feeds both the clock check and the site roll-up.
             per_device = (
-                batch.groupBy("site", "device_id")
+                batch.groupBy("site", "device_id", "source")
                 .agg(F.percentile_approx("offset_ms", 0.5, 100).alias("offset"), F.count(F.lit(1)).alias("n"))
                 .collect()
             )
+            # Clock and lateness checks only mean something for readings sent straight to Kafka:
+            # a gateway file is late by design.
             off_clock = {r.device_id: float(r.offset) for r in per_device
-                         if r.n >= 5 and abs(r.offset) > rules.max_clock_offset_ms}
+                         if r.source == "kafka" and r.n >= 5 and abs(r.offset) > rules.max_clock_offset_ms}
             per_site: dict[str, int] = {}
             for r in per_device:
                 per_site[r.site] = per_site.get(r.site, 0) + 1
-            alerts = stream_checks.ingest(float(stats.late), off_clock, now_ms)
+            kafka_late = next((float(r.late) for r in per_source if r.source == "kafka"), 0.0)
+            alerts = stream_checks.ingest(kafka_late, off_clock, now_ms)
             site_changes = sites.devices_seen(per_site, now_ms)
             publish_site_alerts(site_changes)
             lines = [
                 to_line(
                     "pipeline",
-                    {},
+                    {"source": r.source},
                     {
-                        "records": n,
-                        "lat_p50_ms": float(stats.q[0]),
-                        "lat_p95_ms": float(stats.q[1]),
-                        "lat_p99_ms": float(stats.q[2]),
-                        "lat_max_ms": float(stats.mx),
-                        "produce_p50_ms": float(stats.produce[0]),
-                        "produce_p95_ms": float(stats.produce[1]),
-                        "late_share": float(stats.late),
-                        "off_clock_devices": len(off_clock),
+                        "records": int(r.n),
+                        "lat_p50_ms": float(r.q[0]),
+                        "lat_p95_ms": float(r.q[1]),
+                        "lat_p99_ms": float(r.q[2]),
+                        "lat_max_ms": float(r.mx),
+                        "produce_p50_ms": float(r.produce[0]),
+                        "produce_p95_ms": float(r.produce[1]),
+                        "upload_p50_ms": float(r.upload) if r.upload is not None else None,
+                        "late_share": float(r.late),
+                        "off_clock_devices": len(off_clock) if r.source == "kafka" else None,
                         "batch_id": int(batch_id),
                     },
                     now_ms,
                 )
+                for r in per_source
             ]
             faults = (
                 batch.where(F.col("fault") != "")
@@ -359,8 +409,10 @@ def main() -> None:
     starters = {
         "pipeline": lambda: start(readings, "pipeline", write_pipeline, "append", cfg.trigger_pipeline),
         "anomalies": lambda: start(anomalies, "anomalies", write_anomalies, "append", cfg.trigger_anomalies),
-        "aggregates": lambda: start(windowed, "aggregates", write_aggregates, "update", cfg.trigger_aggregates),
+        "aggregates": lambda: start(windowed(), "aggregates", write_aggregates, "update", cfg.trigger_aggregates),
     }
+    if cfg.landing_path:
+        starters["files_to_kafka"] = lambda: start_files_to_kafka(spark, cfg)
     if cfg.raw_path:
         starters["raw_to_hdfs"] = start_raw
     running = {name: begin() for name, begin in starters.items()}

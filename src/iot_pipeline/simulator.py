@@ -1,7 +1,9 @@
 """Publish simulated sensor readings to Kafka at a fixed rate.
 
 ``DEVICES x RATE_HZ`` readings per second, keyed by device id so each device's
-readings stay in order within a partition. A small share of readings is held
+readings stay in order within a partition. Sites listed in ``FILE_SITES`` go
+through a gateway instead, which uploads a file per minute to HDFS
+(``gateway.py``). A small share of readings is held
 back for 2-15 s before sending, to exercise the streaming job's watermark.
 
     python -m iot_pipeline.simulator
@@ -19,6 +21,7 @@ from confluent_kafka import Producer
 
 from iot_pipeline.config import SimulatorConfig
 from iot_pipeline.devices import FaultConfig, SiteOutages, build_fleet
+from iot_pipeline.gateway import FileGateway, FileSender, WebHdfs
 
 log = logging.getLogger("simulator")
 
@@ -42,6 +45,13 @@ def main() -> None:
         }
     )
     rng = random.Random(cfg.seed + 1)
+    file_sites = {s.strip() for s in cfg.file_sites.split(",") if s.strip()}
+    gateway = FileGateway(file_sites) if file_sites else None
+    sender = None
+    if gateway:
+        sender = FileSender(WebHdfs(cfg.webhdfs_url), cfg.landing_dir)
+        sender.start()
+        log.info("sites %s upload a file a minute to %s", sorted(file_sites), cfg.landing_dir)
     stopping = False
 
     def stop(*_):
@@ -78,6 +88,8 @@ def main() -> None:
             reading = device.reading(now_ms)
             if reading is None:
                 continue
+            if gateway and gateway.add(reading, now_ms):
+                continue
             key = device.device_id.encode()
             value = json.dumps(reading, separators=(",", ":")).encode()
             if reading["fault"]:
@@ -94,6 +106,9 @@ def main() -> None:
             send(key, value)
             sent += 1
         producer.poll(0)
+        if gateway:
+            for item in gateway.due(now_ms):
+                sender.queue.put(item)
 
         elapsed = mono - window_start
         if elapsed >= cfg.stats_every_s:

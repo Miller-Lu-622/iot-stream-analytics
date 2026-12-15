@@ -11,7 +11,8 @@ report per site and minute:
   devices are the most seen in any minute of the 10 minutes up to that one:
   only the past counts, so devices added later don't make earlier minutes
   look incomplete, and removed devices stop counting after 10 minutes;
-* late readings (more than 2 s from event to Kafka) and duplicates.
+* late readings (more than 2 s from event to Kafka; readings from gateway
+  files are late by design and not counted) and duplicates.
 
 A site whose completeness drops below ``MIN_COMPLETENESS`` raises a
 ``low_completeness`` ops alert (and a ``resolved`` one when it recovers).
@@ -114,15 +115,22 @@ def read_hours(spark: SparkSession, first_ms: int, last_ms: int) -> DataFrame:
 def site_minute_report(hours: DataFrame, first_ms: int, end_ms: int) -> DataFrame:
     """One row per site and minute in [first_ms, end_ms). ``hours`` must also
     cover the ``KNOWN_WINDOW_MS`` before ``first_ms``."""
-    window = hours.where((F.col("ts") >= first_ms - KNOWN_WINDOW_MS) & (F.col("ts") < end_ms)).withColumn(
-        "minute_ms", (F.col("ts") / MINUTE_MS).cast("long") * MINUTE_MS
+    if "source" not in hours.columns:  # archives written before gateway files existed
+        hours = hours.withColumn("source", F.lit(None).cast("string"))
+    window = (
+        hours.where((F.col("ts") >= first_ms - KNOWN_WINDOW_MS) & (F.col("ts") < end_ms))
+        .withColumn("minute_ms", (F.col("ts") / MINUTE_MS).cast("long") * MINUTE_MS)
+        .withColumn("source", F.coalesce(F.col("source"), F.lit("kafka")))
     )
+    direct = F.col("source") == "kafka"
     aggs = [
         F.count(F.lit(1)).alias("readings"),
         F.countDistinct("device_id", "seq").alias("distinct_readings"),
         F.countDistinct("device_id").alias("devices"),
         F.sum(F.when(F.col("fault") != "", 1).otherwise(0)).alias("faulty_readings"),
-        F.sum(F.when(F.expr("unix_millis(kafka_ts)") - F.col("ts") > 2000, 1).otherwise(0)).alias("late_readings"),
+        F.sum(F.when(direct & (F.expr("unix_millis(kafka_ts)") - F.col("ts") > 2000), 1).otherwise(0))
+        .alias("late_readings"),
+        F.sum(F.when(direct, 0).otherwise(1)).alias("file_readings"),
     ] + [F.avg(m).alias(f"{m}_avg") for m in METRICS]
     recent = Window.partitionBy("site").orderBy("minute_ms").rangeBetween(-(KNOWN_WINDOW_MS - MINUTE_MS), 0)
     return (
@@ -168,7 +176,7 @@ def run_once(spark: SparkSession, hdfs: Hdfs, sink: InfluxSink, check: Completen
             fields = {
                 k: r[k]
                 for k in ("readings", "distinct_readings", "devices", "known_devices", "expected_readings",
-                          "completeness", "faulty_readings", "late_readings", "duplicates")
+                          "completeness", "faulty_readings", "late_readings", "file_readings", "duplicates")
             }
             fields.update({f"{m}_avg": r[f"{m}_avg"] for m in METRICS})
             fields = {k: (float(v) if isinstance(v, float) else int(v) if v is not None else None)

@@ -64,17 +64,32 @@ def build_report(cfg: StreamConfig, minutes: float, label: str) -> str:
     out = [f"### {label}", "", f"Window: {_iso(start_ms)} to {_iso(stop_ms)} ({seconds:.0f} s)", ""]
 
     out += ["| Metric | Value |", "|---|---|"]
+    if not pipe.empty and "source" not in pipe:
+        pipe["source"] = "kafka"  # runs from before readings were tagged with their source
+    if not alert_lat.empty and "source" not in alert_lat:
+        alert_lat["source"] = "kafka"
     if not pipe.empty:
         total = int(pipe["records"].sum())
         out.append(f"| Readings processed | {total:,} ({total / seconds:,.0f}/s) |")
-        out.append(f"| Event-to-Spark latency p50 (median of batches) | {pipe['lat_p50_ms'].median():,.0f} ms |")
-        out.append(f"| Event-to-Spark latency p95 (median of batches) | {pipe['lat_p95_ms'].median():,.0f} ms |")
-        out.append(f"| Event-to-Spark latency p99 (worst batch) | {pipe['lat_p99_ms'].max():,.0f} ms |")
-        out.append(f"| Producer-to-Kafka p95 (median of batches) | {pipe['produce_p95_ms'].median():,.0f} ms |")
-    if not alert_lat.empty:
-        p50 = alert_lat["lat_p50_ms"].median()
-        out.append(f"| Alert latency p50 (event to InfluxDB, median of batches) | {p50:,.0f} ms |")
-        out.append(f"| Alert latency max | {alert_lat['lat_max_ms'].max():,.0f} ms |")
+        direct = pipe[pipe["source"] == "kafka"]
+        if not direct.empty:
+            out.append(f"| Event-to-Spark latency p50 (median of batches) | {direct['lat_p50_ms'].median():,.0f} ms |")
+            out.append(f"| Event-to-Spark latency p95 (median of batches) | {direct['lat_p95_ms'].median():,.0f} ms |")
+            out.append(f"| Event-to-Spark latency p99 (worst batch) | {direct['lat_p99_ms'].max():,.0f} ms |")
+            out.append(f"| Producer-to-Kafka p95 (median of batches) | {direct['produce_p95_ms'].median():,.0f} ms |")
+        files = pipe[pipe["source"] == "file"]
+        if not files.empty:
+            n = int(files["records"].sum())
+            out.append(f"| Readings via gateway files | {n:,} ({n / max(total, 1):.0%}) |")
+            if "upload_p50_ms" in files:
+                out.append(f"| Gateway files: event to upload p50 | {files['upload_p50_ms'].median():,.0f} ms |")
+            out.append(f"| Gateway files: event to Spark p50 / p95 | {files['lat_p50_ms'].median():,.0f} / "
+                       f"{files['lat_p95_ms'].median():,.0f} ms |")
+    for source, rows in (alert_lat.groupby("source") if not alert_lat.empty else []):
+        label = "" if source == "kafka" else f" ({source})"
+        out.append(f"| Alert latency p50{label} (event to InfluxDB, median of batches) | "
+                   f"{rows['lat_p50_ms'].median():,.0f} ms |")
+        out.append(f"| Alert latency max{label} | {rows['lat_max_ms'].max():,.0f} ms |")
     if not progress.empty:
         for name, rows in progress.groupby("query"):
             out.append(f"| Spark `{name}`: processed rows/s (median) | {rows['processed_rps'].median():,.0f} |")

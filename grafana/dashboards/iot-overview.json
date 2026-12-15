@@ -19,7 +19,7 @@
     {
       "id": 1,
       "type": "stat",
-      "title": "Readings / s (last 1 min)",
+      "title": "Readings / s (last 3 min)",
       "datasource": {
         "type": "influxdb",
         "uid": "influxdb"
@@ -37,7 +37,7 @@
             "type": "influxdb",
             "uid": "influxdb"
           },
-          "query": "from(bucket: \"iot\")\n  |> range(start: -1m)\n  |> filter(fn: (r) => r._measurement == \"pipeline\" and r._field == \"records\")\n  |> sum()\n  |> map(fn: (r) => ({r with _value: float(v: r._value) / 60.0}))"
+          "query": "from(bucket: \"iot\")\n  |> range(start: -3m)\n  |> filter(fn: (r) => r._measurement == \"pipeline\" and r._field == \"records\")\n  |> group()\n  |> sum()\n  |> map(fn: (r) => ({r with _value: float(v: r._value) / 180.0}))"
         }
       ],
       "fieldConfig": {
@@ -66,7 +66,7 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "Event-to-Spark latency p95",
+      "title": "Event-to-Spark latency p95 (Kafka)",
       "datasource": {
         "type": "influxdb",
         "uid": "influxdb"
@@ -84,7 +84,7 @@
             "type": "influxdb",
             "uid": "influxdb"
           },
-          "query": "from(bucket: \"iot\")\n  |> range(start: -1m)\n  |> filter(fn: (r) => r._measurement == \"pipeline\" and r._field == \"lat_p95_ms\")\n  |> median()"
+          "query": "from(bucket: \"iot\")\n  |> range(start: -1m)\n  |> filter(fn: (r) => r._measurement == \"pipeline\" and r.source == \"kafka\" and r._field == \"lat_p95_ms\")\n  |> median()"
         }
       ],
       "fieldConfig": {
@@ -113,7 +113,7 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "Alert latency (median)",
+      "title": "Alert latency (median, Kafka)",
       "datasource": {
         "type": "influxdb",
         "uid": "influxdb"
@@ -131,7 +131,7 @@
             "type": "influxdb",
             "uid": "influxdb"
           },
-          "query": "from(bucket: \"iot\")\n  |> range(start: -5m)\n  |> filter(fn: (r) => r._measurement == \"alert_latency\" and r._field == \"lat_p50_ms\")\n  |> median()"
+          "query": "from(bucket: \"iot\")\n  |> range(start: -5m)\n  |> filter(fn: (r) => r._measurement == \"alert_latency\" and r.source == \"kafka\" and r._field == \"lat_p50_ms\")\n  |> median()"
         }
       ],
       "fieldConfig": {
@@ -254,7 +254,7 @@
     {
       "id": 6,
       "type": "timeseries",
-      "title": "Throughput (readings / s)",
+      "title": "Throughput by source (readings / s)",
       "datasource": {
         "type": "influxdb",
         "uid": "influxdb"
@@ -272,7 +272,7 @@
             "type": "influxdb",
             "uid": "influxdb"
           },
-          "query": "from(bucket: \"iot\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"pipeline\" and r._field == \"records\")\n  |> aggregateWindow(every: 10s, fn: sum, createEmpty: false)\n  |> map(fn: (r) => ({r with _value: float(v: r._value) / 10.0, _field: \"readings/s\"}))"
+          "query": "from(bucket: \"iot\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"pipeline\" and r._field == \"records\")\n  |> aggregateWindow(every: 1m, fn: sum, createEmpty: false)\n  |> map(fn: (r) => ({r with _value: float(v: r._value) / 60.0}))"
         }
       ],
       "fieldConfig": {
@@ -281,8 +281,12 @@
           "custom": {
             "lineWidth": 1,
             "fillOpacity": 10,
-            "showPoints": "never"
-          }
+            "showPoints": "never",
+            "stacking": {
+              "mode": "normal"
+            }
+          },
+          "displayName": "${__field.labels.source}"
         },
         "overrides": []
       },
@@ -299,7 +303,7 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Event-to-Spark latency",
+      "title": "Event-to-Spark latency (devices on Kafka)",
       "datasource": {
         "type": "influxdb",
         "uid": "influxdb"
@@ -317,7 +321,7 @@
             "type": "influxdb",
             "uid": "influxdb"
           },
-          "query": "from(bucket: \"iot\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"pipeline\" and (r._field == \"lat_p50_ms\" or r._field == \"lat_p95_ms\" or r._field == \"lat_p99_ms\"))\n  |> aggregateWindow(every: 10s, fn: mean, createEmpty: false)"
+          "query": "from(bucket: \"iot\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"pipeline\" and r.source == \"kafka\" and (r._field == \"lat_p50_ms\" or r._field == \"lat_p95_ms\" or r._field == \"lat_p99_ms\"))\n  |> aggregateWindow(every: 10s, fn: mean, createEmpty: false)"
         }
       ],
       "fieldConfig": {
@@ -1052,6 +1056,156 @@
           },
           "min": 0,
           "displayName": "executor ${__field.labels.executor}"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 400,
+      "type": "row",
+      "title": "Gateway files (HDFS landing -> Kafka)",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 57,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 401,
+      "type": "timeseries",
+      "title": "File path latency: event -> upload -> Spark",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 58,
+        "w": 9,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "query": "from(bucket: \"iot\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"pipeline\" and r.source == \"file\" and (r._field == \"upload_p50_ms\" or r._field == \"lat_p50_ms\" or r._field == \"lat_p95_ms\"))\n  |> aggregateWindow(every: 30s, fn: mean, createEmpty: false)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never"
+          },
+          "unit": "ms",
+          "displayName": "${__field.name}"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 402,
+      "type": "timeseries",
+      "title": "Gateway readings bridged into Kafka (rows per trigger)",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      },
+      "gridPos": {
+        "x": 9,
+        "y": 58,
+        "w": 7,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "query": "from(bucket: \"iot\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"spark_progress\" and r.query == \"files_to_kafka\" and r._field == \"input_rows\")"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 60,
+            "lineWidth": 1
+          },
+          "displayName": "rows"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 403,
+      "type": "timeseries",
+      "title": "Alert latency by source (median)",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 58,
+        "w": 8,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "query": "from(bucket: \"iot\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"alert_latency\" and r._field == \"lat_p50_ms\")\n  |> keep(columns: [\"_time\", \"_value\", \"source\"])\n  |> aggregateWindow(every: 30s, fn: mean, createEmpty: false)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never"
+          },
+          "unit": "ms",
+          "displayName": "${__field.labels.source}"
         },
         "overrides": []
       },
