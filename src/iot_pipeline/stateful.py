@@ -7,6 +7,11 @@ processing-time timeout fires when a device sends nothing for
 come in files (``source == "file"``) arrive in bursts a minute or more apart, so
 they get their own, longer, ``file_offline_after_ms``.
 
+With ``emit_levels`` the function also returns, once per device and batch, a
+``level`` row per metric: the detector's level gap (``DeviceDetector.level_gap``)
+as ``score``. These are not alerts; the streaming job compares them across a
+site (``checks.SiteCorrelation``).
+
 Detector parameters can differ by device type (``tuning.py``): either given as
 a dict (offline replay), or carried on every reading as the columns
 ``PARAM_INPUT_COLUMNS``, which the streaming job joins on from the parameter
@@ -123,6 +128,7 @@ def make_detect_fn(
     offline_after_ms: int,
     file_offline_after_ms: int | None = None,
     by_type: dict[str, DetectorParams] | None = None,
+    emit_levels: bool = False,
 ) -> Callable:
     cache: dict = {}
 
@@ -156,6 +162,15 @@ def make_detect_fn(
         use = params_for(readings) if readings is not None else params
         det = DeviceDetector.from_json(state.get[0], use) if state.exists else DeviceDetector(use)
         rows = run_detector(det, device_id, readings, gap_alert_ms=offline_after_ms) if readings is not None else []
+        if emit_levels and readings is not None:
+            for metric in METRICS:
+                gap = det.level_gap(metric)
+                if gap is not None:
+                    rows.append({
+                        "device_id": device_id, "site": det.site, "device_type": det.device_type,
+                        "event_ms": int(det.last_seen_ms), "metric": metric, "value": det.stats[metric].fast,
+                        "score": float(gap), "kind": "level", "fault": "", "fault_id": -1, "source": det.source,
+                    })
         state.update((det.to_json(),))
         state.setTimeoutDuration(quiet_limit(det))
         yield _frame(rows)

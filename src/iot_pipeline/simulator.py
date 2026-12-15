@@ -20,7 +20,7 @@ import time
 from confluent_kafka import Producer
 
 from iot_pipeline.config import SimulatorConfig
-from iot_pipeline.devices import FaultConfig, SiteOutages, build_fleet
+from iot_pipeline.devices import FaultConfig, SiteEvents, SiteOutages, build_fleet
 from iot_pipeline.gateway import FileGateway, FileSender, WebHdfs
 
 log = logging.getLogger("simulator")
@@ -31,6 +31,7 @@ def main() -> None:
     cfg = SimulatorConfig()
     fleet = build_fleet(cfg.devices, cfg.sites, seed=cfg.seed, faults=FaultConfig(rate=cfg.fault_rate))
     outages = SiteOutages(fleet, cfg.site_outage_every_minutes, seed=cfg.seed + 2)
+    events = SiteEvents(fleet, cfg.site_event_every_minutes, seed=cfg.seed + 3)
     for device in fleet[-cfg.clock_offset_devices:] if cfg.clock_offset_devices > 0 else []:
         device.clock_offset_ms = int(cfg.clock_offset_seconds * 1000)
         log.info("%s clock off by %+.0fs", device.device_id, cfg.clock_offset_seconds)
@@ -84,6 +85,9 @@ def main() -> None:
         down = outages.tick(now_ms, interval * 1000)
         if down:
             log.info("site outage: %s until %d", down, outages.down_until[down])
+        started = events.tick(now_ms, interval * 1000)
+        if started:
+            log.info("site event: %s %s %+.0f sd", *started)
         for device in fleet:
             reading = device.reading(now_ms)
             if reading is None:

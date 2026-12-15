@@ -86,6 +86,7 @@ class SimulatorConfig:
     late_fraction: float = float(_env("LATE_FRACTION", "0.005"))
     seed: int = int(_env("SEED", "7"))
     site_outage_every_minutes: float = float(_env("SITE_OUTAGE_EVERY_MINUTES", "10"))  # 0 = never
+    site_event_every_minutes: float = float(_env("SITE_EVENT_EVERY_MINUTES", "5"))  # 0 = never
     clock_offset_devices: int = int(_env("CLOCK_OFFSET_DEVICES", "0"))
     clock_offset_seconds: float = float(_env("CLOCK_OFFSET_SECONDS", "-40"))  # negative = clock behind
     file_sites: str = _env("FILE_SITES", "")  # comma-separated sites whose gateway uploads files to HDFS

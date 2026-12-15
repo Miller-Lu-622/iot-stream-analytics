@@ -11,7 +11,8 @@ minute of data independently of the stream, keeps per-minute and per-hour
 rollups up to date with `MERGE INTO`, and maintains the table (compaction,
 snapshot expiry, retention) and **learns the detector's parameters per device
 type** from that history, which the stream picks up through a stream-static
-join. Both Spark jobs run on a small **Spark standalone cluster** (a
+join; the stream also compares devices across each site to catch a metric
+moving at a whole site at once. Both Spark jobs run on a small **Spark standalone cluster** (a
 master and two workers), so executors, shuffles and lost workers are real. One
 `docker compose up` starts all of it.
 
@@ -109,6 +110,33 @@ Learned on the live system: Gaussian metrics stay at 5.1-5.3, pump vibration
 goes to 7.6, the freezer thermometer gets `stuck` after 44 equal readings
 instead of 25 and a noise floor of half a step.
 
+### Site events
+
+Some problems hit a whole site at once: a cooling failure warms every device,
+a voltage sag lowers every device's power draw. The simulator now and then
+moves one metric of every device at one site together by 4 noise standard
+deviations (each device's own): a 60 s ramp, 90 s at full shift, a 60 s ramp
+back. Each device's own detector compares a fast with a slow average and
+waits for a gap of 4; this event opens a gap of about 3, so most devices
+never flag it on their own.
+
+Across the site it is plain. Every batch, each device's detector also reports
+its current gap (fast minus slow average, in its own noise standard
+deviations). The stream driver keeps the latest gap of every device and takes
+the median per (site, metric). One device's gap wanders; the median of 25
+barely moves unless something moves them all.
+
+| Step | Rule |
+|---|---|
+| baseline | the site median's own slow average (5-minute time constant), frozen while an event is open, so slow swings that many devices share are not events |
+| fire | median at least 1.75 off the baseline for two batches, from at least 5 devices |
+| resolve | under 1.0 off the baseline for a minute: a gap swings through zero to the other side as the event ramps back, and that must not end it and open another |
+| fold | while open, device `zscore` and `drift` alerts for that site and metric are stored but not sent to the Kafka `alerts` topic |
+
+Gateway devices report once a minute, so their last gap counts for 150 s
+instead of 30 s.
+
+
 
 
 Device alerts say a sensor looks wrong. These say the pipeline, or a whole
@@ -123,6 +151,7 @@ written to InfluxDB as `ops_alerts` and shown in their own dashboard row
 | `late_data` | more than 5% of readings arrive over 2 s after their event time, 2 batches in a row | pipeline query |
 | `low_completeness` | a site delivered under 80% of the readings its devices should have sent in a minute | batch job on HDFS |
 | `site_outage` | within 60 s, at least 5 devices and 30% of a site's devices went offline | anomalies query |
+| `site_event` | one metric moved at most of a site's devices at once (see [Site events](#site-events)) | anomalies query |
 | `worker_down` | fewer live Spark workers than in the last 10 minutes | master status, every 30 s |
 | `task_failures` | Spark tasks failed since the last look | executor metrics, every 30 s |
 | `query_restarted` | a streaming query failed and the driver restarted it from its checkpoint | stream driver |
@@ -260,6 +289,16 @@ the 0.25-degree freezer thermometer are only 3-6 steps of its own
 variability, and a slightly higher threshold there misses some of them: a
 coarse sensor hides small faults whatever the threshold.
 
+**Site events** (learned parameters, site events every 2.5 minutes, 46
+minutes, nothing killed or restarted): 14 of 15 site events caught and all
+13 `site_event` alerts true; 75 device alerts folded into them. On the six
+Kafka sites an event is reported 41-61 s after it starts, about 1.75 standard
+deviations into its 60 s ramp. On the two gateway sites it took 114-290 s,
+and one was missed: their readings arrive a minute at a time and 50 s late.
+Device detection over the last 25 minutes: recall 96-100% per fault kind,
+precision 95.3%. Spark lagged its triggers at times in this run (22
+`query_lagging` alerts, p99 latency up to 22 s): the laptop was swapping.
+
 **Losing a worker.** With the stream running, one of the two workers was
 killed for 2.5 minutes. Its executors were gone at once; `worker_down` fired
 22 s later. The stream kept going on the other worker's executor (2 cores
@@ -319,7 +358,15 @@ went wrong in three ways:
    event gave a run of 7-12 sigma residuals, enough to push Gaussian
    metrics' thresholds to 7-9 and lose spikes. Scoring the history with the
    detector itself, which is what the threshold is compared against, fixed it.
-10. **A silence you can't time.** Gateway devices deliver a file a minute, so
+10. **Learned parameters stopped arriving.** From a clean start the stream
+   kept using the defaults although the batch job had written parameters.
+   Iceberg's Spark catalog caches loaded tables, and the stream's join kept
+   reading the table as it was when cached. A small test showed it: an empty
+   table picked up its first insert but not the next overwrite. Turning the
+   catalog cache off (`cache-enabled false` in `spark-defaults.conf`) made
+   every new snapshot apply within one trigger. The earlier comparison had
+   restarted the stream after parameters existed, which hid the problem.
+11. **A silence you can't time.** Gateway devices deliver a file a minute, so
    "no data for 30 s" is normal for them, and with a 3-minute limit their
    45-90 s dropouts went unnoticed (72% dropout recall). Their silences are
    now read from the data itself: when the next file shows a gap of over 30 s
@@ -397,6 +444,11 @@ images.
   (site, minute), so re-running a minute is safe. A small state file on HDFS records
   the last minute done, so a restart carries on where it stopped and catches up
   at most an hour at a time.
+- **Site events in the driver, from the detector's own state.** The level
+  gaps come out of the per-device state the detector keeps anyway, so the
+  site check needs no second pass over the readings and no state of its own
+  in Spark: a few hundred numbers per batch, compared in the driver like the
+  site outage roll-up.
 - **Parameters through a stream-static join**, not baked into the stream
   job: the detector function stays the same, the parameters arrive as columns
   on each reading, and Spark re-reads the static side for every micro-batch,

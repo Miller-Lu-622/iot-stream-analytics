@@ -79,3 +79,13 @@ def test_outage_episodes_and_site_scoring():
     site_alerts = pd.DataFrame({"site": ["s1", "s3"], "event_ms": [150_000, 150_000]})
     r = evaluate_sites(outages, site_alerts)
     assert (r["outages"], r["caught"], r["alerts"], r["true_alerts"]) == (2, 1, 2, 1)
+
+
+def test_site_events_scored_per_site_with_grace_after_the_end():
+    from iot_pipeline.evaluation import evaluate_site_events
+
+    events = pd.DataFrame({"site": ["a", "b"], "first_ms": [0, 1000], "last_ms": [200_000, 201_000]})
+    alerts = pd.DataFrame({"site": ["a", "b", "c"], "event_ms": [45_000, 250_000, 50_000]})
+    r = evaluate_site_events(events, alerts, grace_ms=60_000)
+    assert r["events"] == 2 and r["caught"] == 2 and r["median_delay_s"] == (45 + 249) / 2
+    assert r["alerts"] == 3 and r["true_alerts"] == 2

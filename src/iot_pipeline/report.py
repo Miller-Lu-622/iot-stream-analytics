@@ -20,8 +20,9 @@ from datetime import datetime, timezone
 import pandas as pd
 from influxdb_client import InfluxDBClient
 
+from iot_pipeline import SITE_EVENT
 from iot_pipeline.config import StreamConfig
-from iot_pipeline.evaluation import evaluate, evaluate_sites
+from iot_pipeline.evaluation import evaluate, evaluate_site_events, evaluate_sites
 
 LOOKBACK_MS = 5 * 60_000
 
@@ -104,6 +105,7 @@ def build_report(cfg: StreamConfig, minutes: float, label: str) -> str:
         seen_faults = faults[["device_id", "kind", "fault_id", "first_ms"]]
         starts = faults.groupby("fault_id")["first_ms"].min()
         keep = starts[(starts >= start_ms) & (starts < stop_ms - 30_000)].index
+        every_fault = faults
         faults = faults[faults["fault_id"].isin(keep)]
     anomalies = anomalies.rename(columns={"time_ms": "event_ms"}) if not anomalies.empty else anomalies
     if not anomalies.empty:
@@ -144,6 +146,26 @@ def build_report(cfg: StreamConfig, minutes: float, label: str) -> str:
             prec = f"{s['precision']:.0%}" if s["precision"] is not None else "-"
             out.append(f"Site outages: {s['outages']}, caught {s['caught']} ({recall}); "
                        f"site alerts {s['alerts']}, true {s['true_alerts']} ({prec}).")
+        def site_events(rows: pd.DataFrame) -> pd.DataFrame:
+            rows = rows[rows["kind"] == SITE_EVENT]
+            return rows.groupby("fault_id").agg(site=("site", "first"), first_ms=("first_ms", "min"),
+                                                last_ms=("last_ms", "max")).reset_index(drop=True)
+
+        if "last_ms" in faults and (every_fault["kind"] == SITE_EVENT).any():
+            events = site_events(faults)
+            ev_alerts = (
+                firing[firing["check"] == "site_event"].assign(site=lambda d: d["subject"].str.split("/").str[0])
+                .rename(columns={"time_ms": "event_ms"})[["site", "event_ms"]]
+                if not firing.empty else pd.DataFrame(columns=["site", "event_ms"])
+            )
+            e = evaluate_site_events(events, ev_alerts, precision_window=(start_ms, stop_ms),
+                                     all_events=site_events(every_fault))
+            recall = f"{e['recall']:.0%}" if e["recall"] is not None else "-"
+            prec = f"{e['precision']:.0%}" if e["precision"] is not None else "-"
+            delay = f"{e['median_delay_s']:.0f} s" if e["median_delay_s"] is not None else "-"
+            out.append(f"Site events (a metric moving at a whole site): {e['events']}, caught {e['caught']} "
+                       f"({recall}), median delay {delay}; site_event alerts {e['alerts']}, "
+                       f"true {e['true_alerts']} ({prec}).")
     if not routing.empty:
         sent, held = int(routing["sent"].sum()), int(routing["folded"].sum())
         out.append(f"Device alerts sent to Kafka: {sent:,}; folded into site alerts: {held:,}.")

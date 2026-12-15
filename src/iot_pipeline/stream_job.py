@@ -39,7 +39,7 @@ from pyspark.sql.streaming import StreamingQueryListener
 from pyspark.sql.streaming.state import GroupStateTimeout
 
 from iot_pipeline import METRICS, lake
-from iot_pipeline.checks import ClusterChecks, OpsAlert, SiteRollup, StreamChecks
+from iot_pipeline.checks import ClusterChecks, OpsAlert, SiteCorrelation, SiteRollup, StreamChecks
 from iot_pipeline.config import StreamConfig
 from iot_pipeline.influx import InfluxSink
 from iot_pipeline.lineproto import to_line
@@ -176,6 +176,7 @@ def main() -> None:
     rules = cfg.check_rules()
     stream_checks = StreamChecks(rules, cfg.trigger_ms())
     sites = SiteRollup(rules)  # driver-side state: shared by the anomalies and pipeline queries
+    correlation = SiteCorrelation(rules)  # site events from the devices' level gaps (anomalies query)
     spark.streams.addListener(ProgressToInflux(sink, stream_checks))
 
     sc = spark.sparkContext
@@ -192,13 +193,14 @@ def main() -> None:
     ).start()
 
     def publish_site_alerts(alerts: list[OpsAlert]) -> None:
-        site_alerts = [a for a in alerts if a.check == "site_outage"]
+        site_alerts = [a for a in alerts if a.check in ("site_outage", "site_event")]
         if not site_alerts:
             return
         (
             spark.createDataFrame(
-                [(a.subject, json.dumps({"kind": "site_outage", "site": a.subject, "state": a.state,
-                                         "event_ms": a.ts_ms, "devices": a.value, "message": a.message}))
+                [(a.subject.split("/")[0],
+                  json.dumps({"kind": a.check, "site": a.subject.split("/")[0], "subject": a.subject,
+                              "state": a.state, "event_ms": a.ts_ms, "value": a.value, "message": a.message}))
                  for a in site_alerts],
                 "key string, value string",
             )
@@ -251,7 +253,8 @@ def main() -> None:
         detector_input
         .groupBy("device_id")
         .applyInPandasWithState(
-            make_detect_fn(cfg.detector_params(), cfg.offline_after_ms, cfg.file_offline_after_ms),
+            make_detect_fn(cfg.detector_params(), cfg.offline_after_ms, cfg.file_offline_after_ms,
+                           emit_levels=True),
             outputStructType=ANOMALY_SCHEMA,
             stateStructType=STATE_SCHEMA,
             outputMode="append",
@@ -260,14 +263,23 @@ def main() -> None:
     )
 
     def write_anomalies(batch: DataFrame, batch_id: int) -> None:
-        rows = [r.asDict() for r in batch.collect()]
-        if not rows:
+        everything = [r.asDict() for r in batch.collect()]
+        if not everything:
             return
         written_ms = int(time.time() * 1000)
+        # Level rows are not alerts: they feed the site-wide check.
+        levels = [r for r in everything if r["kind"] == "level"]
+        rows = [r for r in everything if r["kind"] != "level"]
+        events = correlation.levels(
+            [(r["site"], r["device_id"], r["metric"], r["score"], r["source"]) for r in levels], written_ms)
+        for a in events:
+            (log.warning if a.state == "firing" else log.info)("%s %s: %s", a.check, a.state, a.message)
         fired, folded = sites.offline(
             [(r["site"], r["device_id"], r["event_ms"]) for r in rows if r["kind"] == "offline"], written_ms
         )
-        to_send = [r for r in rows if not (r["kind"] == "offline" and r["device_id"] in folded)]
+        fired += events
+        to_send = [r for r in rows if not (r["kind"] == "offline" and r["device_id"] in folded)
+                   and not (r["kind"] in ("drift", "zscore") and correlation.is_open(r["site"], r["metric"]))]
         lines = [
             to_line(
                 "anomalies",
@@ -296,6 +308,15 @@ def main() -> None:
                 )
         lines.append(to_line("alert_routing", {}, {"sent": len(to_send), "folded": len(rows) - len(to_send)},
                              written_ms))
+        touched = {(r["site"], r["metric"]) for r in levels}
+        for site, metric in sorted(touched):
+            median, devices = correlation.medians.get((site, metric), (None, 0))
+            base = correlation.baseline.get((site, metric), (None, 0))[0]
+            if median is not None and base is not None:
+                lines.append(to_line("site_levels", {"site": site, "metric": metric},
+                                     {"median": float(median), "baseline": float(base),
+                                      "off": float(median - base), "devices": int(devices),
+                                      "open": int(correlation.is_open(site, metric))}, written_ms))
         sink.write(lines + ops_lines(fired))
         publish_site_alerts(fired)
         if not to_send:

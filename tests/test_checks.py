@@ -113,3 +113,68 @@ def test_removed_devices_age_out_of_a_sites_size():
         changes += esc.devices_seen({"site-1": 25}, t)
     assert [(a.subject, a.state) for a in changes] == [("site-1", "resolved")]
     assert esc.sites["site-1"].known == 25
+
+
+def _site_levels(n, gap, site="s1", metric="temperature", spread=0.0):
+    return [(site, f"d{i}", metric, gap + spread * ((i % 5) - 2)) for i in range(n)]
+
+
+def test_site_event_fires_on_a_jump_off_the_baseline_and_not_on_slow_swings():
+    from iot_pipeline.checks import CheckRules, SiteCorrelation
+
+    c = SiteCorrelation(CheckRules())
+    t = 0
+    # A slow common swing (like the daily cycle) moves the baseline along with it.
+    for i in range(200):
+        t += 5000
+        assert c.levels(_site_levels(20, 1.8 * min(1, i / 150), spread=0.3), t) == []
+    # A fast jump: two batches over the limit fire once.
+    t += 5000
+    assert c.levels(_site_levels(20, 4.2, spread=0.3), t) == []
+    t += 5000
+    fired = c.levels(_site_levels(20, 4.3, spread=0.3), t)
+    assert [(a.check, a.subject, a.state) for a in fired] == [("site_event", "s1/temperature", "firing")]
+    assert c.is_open("s1", "temperature") and not c.is_open("s1", "power")
+
+
+def test_site_event_survives_the_swing_back_and_resolves_after_a_calm_minute():
+    from iot_pipeline.checks import CheckRules, SiteCorrelation
+
+    c = SiteCorrelation(CheckRules())
+    t = 0
+    for _ in range(20):
+        t += 5000
+        c.levels(_site_levels(20, 0.0), t)
+    for gap in (3.0, 3.0):
+        t += 5000
+        c.levels(_site_levels(20, gap), t)
+    assert c.is_open("s1", "temperature")
+    # Ramping back: the gap crosses zero briefly on its way to the other side.
+    for gap in (0.5, -0.2, -2.5, -2.5, -1.5):
+        t += 5000
+        assert c.levels(_site_levels(20, gap), t) == []
+    out = []
+    for _ in range(14):  # calm for over a minute
+        t += 5000
+        out += c.levels(_site_levels(20, 0.1), t)
+    assert [a.state for a in out] == ["resolved"]
+
+
+def test_site_event_needs_enough_devices():
+    from iot_pipeline.checks import CheckRules, SiteCorrelation
+
+    c = SiteCorrelation(CheckRules())
+    for t in (5000, 10000, 15000):
+        assert c.levels(_site_levels(3, 5.0 if t > 5000 else 0.0), t) == []
+
+
+def test_gateway_devices_levels_count_until_their_next_file():
+    from iot_pipeline.checks import CheckRules, SiteCorrelation
+
+    c = SiteCorrelation(CheckRules())
+    rows = [("s", f"d{i}", "power", 0.0, "file") for i in range(10)]
+    c.levels(rows, 0)
+    c.levels([("s", "k0", "power", 0.0, "kafka")], 60_000)  # a minute later, no new file yet
+    assert c.medians[("s", "power")][1] == 11  # the gateway devices still count
+    c.levels([("s", "k0", "power", 0.0, "kafka")], 200_000)
+    assert len(c.latest[("s", "power")]) == 1

@@ -77,3 +77,23 @@ def test_clock_offset_shifts_timestamps_only():
     device = build_fleet(1, 1, faults=FaultConfig(rate=0.0))[0]
     device.clock_offset_ms = -40_000
     assert device.reading(100_000)["ts"] == 60_000
+
+
+def test_site_event_moves_one_metric_at_every_device_of_a_site_and_is_labelled():
+    from iot_pipeline import SITE_EVENT
+    from iot_pipeline.devices import FaultConfig, SiteEvents, build_fleet
+
+    fleet = build_fleet(16, 2, faults=FaultConfig(rate=0), quirks=False)
+    events = SiteEvents(fleet, every_minutes=0.001, sigma=4.0, ramp_s=10, hold_s=10, seed=1)
+    started = events.tick(0, 1000)
+    assert started is not None
+    site, metric, sigma = started
+    at_site = [d for d in fleet if d.site == site]
+    elsewhere = [d for d in fleet if d.site != site]
+    assert all(d.site_shift is not None for d in at_site) and all(d.site_shift is None for d in elsewhere)
+    again = events.tick(1, 1000)
+    assert again is None or again[0] != site  # one event per site at a time
+    r = at_site[0].reading(15_000)  # holding at full shift
+    assert r["fault"] == SITE_EVENT and r["fault_id"] == at_site[0].site_shift.fault_id
+    assert at_site[0].reading(40_000)["fault"] == ""  # over (2 x 10 s ramps + 10 s hold)
+    assert at_site[0].site_shift is None

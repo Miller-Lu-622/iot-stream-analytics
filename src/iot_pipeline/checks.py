@@ -50,6 +50,12 @@ class CheckRules:
     site_recovered_share: float = 0.8
     site_known_window_ms: int = 600_000  # a site's size = most devices seen at once in this window
     workers_window_ms: int = 600_000  # expected workers = most seen alive in this window
+    shift_fire_sd: float = 1.75  # site median level gap, off its own baseline, that starts a site event
+    shift_resolve_sd: float = 1.0  # ... and that ends it
+    shift_baseline_ms: int = 300_000  # time constant of a site's baseline median (frozen during an event)
+    shift_resolve_after_ms: int = 60_000  # ... for this long (the gap crosses zero as an event ramps back)
+    shift_max_age_ms: int = 30_000  # a device's last level counts for this long
+    shift_max_age_file_ms: int = 150_000  # ... or this long for gateway devices (a file a minute)
 
 
 @dataclass(frozen=True)
@@ -245,6 +251,90 @@ class SiteRollup:
                                           event_ms, f"{name}: {len(devices)} of {s.known} devices offline"))
                     folded.update(d for d, _ in items)
         return fired, folded
+
+
+class SiteCorrelation:
+    """Finds a metric moving at every device of a site at once.
+
+    Every device's detector reports its level gap per metric each batch (fast
+    minus slow average, in its own noise standard deviations). One device's gap
+    wanders by a few tenths and its own drift rule waits for 4; the median over
+    a site's devices barely moves, unless something moves them all. The median
+    is compared with the site's own baseline (an average of the median with a
+    ``shift_baseline_ms`` time constant), so slow common swings such as the
+    daily cycle are not events. A ``site_event`` fires when the median has been
+    ``shift_fire_sd`` or more off the baseline for two batches in a row, from at
+    least ``site_min_devices`` devices; the baseline is frozen while it is open.
+    It resolves after ``shift_resolve_after_ms`` under ``shift_resolve_sd``: when
+    an event ramps back the gap swings through zero to the other side, and that
+    must not end it and start another. While it is open, device alerts on that
+    site and metric are folded into it.
+    """
+
+    def __init__(self, rules: CheckRules):
+        self.rules = rules
+        self.latest: dict[tuple[str, str], dict[str, tuple[int, float]]] = {}
+        self.firing: set[tuple[str, str]] = set()
+        self._above: dict[tuple[str, str], int] = {}  # batches in a row over the firing limit
+        self._calm_since: dict[tuple[str, str], int] = {}  # while open: since when under the resolve limit
+        self.medians: dict[tuple[str, str], tuple[float, int]] = {}
+        self.baseline: dict[tuple[str, str], tuple[float, int]] = {}  # (value, updated at)
+        self._lock = threading.Lock()
+
+    def levels(self, rows: Iterable[tuple], now_ms: int) -> list[OpsAlert]:
+        """rows: (site, device_id, metric, gap) or (site, device_id, metric, gap, source) from
+        one batch. Gateway devices (source "file") report once a minute, so their last level
+        counts for longer."""
+        r = self.rules
+        touched = set()
+        out = []
+        with self._lock:
+            for site, device, metric, gap, *rest in rows:
+                ttl = r.shift_max_age_file_ms if rest and rest[0] == "file" else r.shift_max_age_ms
+                self.latest.setdefault((site, metric), {})[device] = (now_ms + ttl, gap)
+                touched.add((site, metric))
+            for key in sorted(touched):
+                devices = self.latest[key]
+                for d in [d for d, (until, _) in devices.items() if until < now_ms]:
+                    del devices[d]
+                if len(devices) < r.site_min_devices:
+                    continue
+                gaps = sorted(g for _, g in devices.values())
+                mid = len(gaps) // 2
+                median = gaps[mid] if len(gaps) % 2 else (gaps[mid - 1] + gaps[mid]) / 2
+                self.medians[key] = (median, len(gaps))
+                base, at = self.baseline.get(key, (median, now_ms))
+                off = median - base
+                if key not in self.firing:  # frozen while an event is open
+                    alpha = 1 - math.exp(-max(0, now_ms - at) / r.shift_baseline_ms)
+                    self.baseline[key] = (base + alpha * (median - base), now_ms)
+                change = None
+                if key not in self.firing:
+                    self._above[key] = self._above.get(key, 0) + 1 if abs(off) >= r.shift_fire_sd else 0
+                    if self._above[key] >= 2:
+                        change = "firing"
+                        self.firing.add(key)
+                        self._above.pop(key)
+                elif abs(off) >= r.shift_resolve_sd:
+                    self._calm_since.pop(key, None)
+                else:
+                    since = self._calm_since.setdefault(key, now_ms)
+                    if now_ms - since >= r.shift_resolve_after_ms:
+                        change = "resolved"
+                        self.firing.discard(key)
+                        self._calm_since.pop(key)
+                if change:
+                    site, metric = key
+                    moved = sum(1 for g in gaps if (g - base) * off > 0 and abs(g - base) >= r.shift_resolve_sd)
+                    text = (f"{site}: {metric} moved together at {moved} of {len(gaps)} devices "
+                            f"({off:+.1f} sd)" if change == "firing"
+                            else f"{site}: {metric} back to normal ({off:+.1f} sd)")
+                    out.append(OpsAlert("site_event", f"{site}/{metric}", change, round(off, 2),
+                                        r.shift_fire_sd if change == "firing" else r.shift_resolve_sd, now_ms, text))
+        return out
+
+    def is_open(self, site: str, metric: str) -> bool:
+        return (site, metric) in self.firing
 
 
 class ClusterChecks:

@@ -16,9 +16,11 @@ from collections import defaultdict
 
 import pandas as pd
 
+from iot_pipeline import SITE_EVENT
+from iot_pipeline.checks import CheckRules, SiteCorrelation
 from iot_pipeline.detector import DetectorParams
-from iot_pipeline.devices import FaultConfig, build_fleet
-from iot_pipeline.evaluation import evaluate
+from iot_pipeline.devices import FaultConfig, SiteEvents, build_fleet
+from iot_pipeline.evaluation import evaluate, evaluate_site_events
 from iot_pipeline.stateful import make_detect_fn
 
 
@@ -56,12 +58,20 @@ def replay(
     by_type: dict[str, DetectorParams] | None = None,
     quirks: bool = True,
     keep_readings: bool = False,
+    site_event_every_minutes: float = 0,
 ) -> dict:
     """Score the detector on a simulated run. ``by_type``: parameters per device
     type (e.g. from ``tuning.learn``); ``keep_readings``: also return every
     reading, to learn parameters from."""
     fleet = build_fleet(devices, 8, seed=seed, faults=FaultConfig(rate=fault_rate), quirks=quirks)
-    detect = make_detect_fn(params or DetectorParams(), offline_after_ms, by_type=by_type)
+    detect = make_detect_fn(params or DetectorParams(), offline_after_ms, by_type=by_type,
+                            emit_levels=site_event_every_minutes > 0)
+    site_events = SiteEvents(fleet, site_event_every_minutes, seed=seed + 3)
+    correlation = SiteCorrelation(CheckRules())
+    site_alerts: list[tuple[str, int]] = []
+    site_log: list = []
+    event_log: list = []
+    spans: dict[int, list] = {}
     kept: list[dict] = []
     states = defaultdict(_State)
     last_seen_wall: dict[str, int] = {}
@@ -85,11 +95,17 @@ def replay(
         pending = defaultdict(list)
         batch_end = t + batch_ms
         for now in range(t, min(batch_end, end), step):
+            started = site_events.tick(now, step)
+            if started:
+                event_log.append((now, *started))
             for device in fleet:
                 r = device.reading(now)
                 if r is None:
                     continue
-                if r["fault"]:
+                if r["fault"] == SITE_EVENT:
+                    span = spans.setdefault(r["fault_id"], [r["site"], r["ts"], r["ts"]])
+                    span[2] = r["ts"]
+                elif r["fault"]:
                     faults.append((r["device_id"], r["fault"], r["fault_id"], r["ts"]))
                 if keep_readings:
                     kept.append(r)
@@ -101,6 +117,7 @@ def replay(
         delayed = [(at, r) for at, r in delayed if at >= batch_end]
         for r in due:
             pending[r["device_id"]].append(r)
+        levels = []
         for device in fleet:
             did = device.device_id
             state = states[did]
@@ -114,7 +131,15 @@ def replay(
                 last_seen_wall[did] = batch_end  # timeout fires once until heard from again
             else:
                 continue
-            alerts.extend(out.to_dict("records"))
+            for rec in out.to_dict("records"):
+                if rec["kind"] == "level":
+                    levels.append((rec["site"], rec["device_id"], rec["metric"], rec["score"]))
+                else:
+                    alerts.append(rec)
+        for a in correlation.levels(levels, batch_end):
+            if a.state == "firing":
+                site_alerts.append((a.subject.split("/")[0], batch_end))
+                site_log.append(a)
         t = batch_end
 
     fault_df = pd.DataFrame(faults, columns=["device_id", "kind", "fault_id", "first_ms"])
@@ -126,6 +151,14 @@ def replay(
     result["readings"] = int(devices * minutes * 60 * rate_hz)
     if keep_readings:
         result["history"] = pd.DataFrame(kept)
+    if site_event_every_minutes:
+        ev = pd.DataFrame([(s, a, b) for s, a, b in spans.values() if a >= start],
+                          columns=["site", "first_ms", "last_ms"])
+        result["site_alert_log"] = site_log
+        result["site_event_log"] = event_log
+        result["site_event_spans"] = ev
+        result["site_events"] = evaluate_site_events(ev, pd.DataFrame(site_alerts, columns=["site", "event_ms"]),
+                                                     precision_window=(start, end))
     result["alert_kinds"] = alert_df["kind"].value_counts().to_dict()
     false = alert_df[(alert_df["kind"] != "offline") & (alert_df["fault"] == "")]
     result["false_by_kind"] = false["kind"].value_counts().to_dict()
@@ -141,6 +174,7 @@ def main() -> None:
     parser.add_argument("--devices", type=int, default=100)
     parser.add_argument("--minutes", type=float, default=60)
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--site-events-every", type=float, default=0, help="minutes between site events (0: none)")
     parser.add_argument("--learn-minutes", type=float, default=0,
                         help="first simulate this long, learn parameters per device type from it, then score")
     args = parser.parse_args()
@@ -152,11 +186,14 @@ def main() -> None:
         learned = learn(history)
         print(learned.drop(columns=["readings"]).to_string(index=False), end="\n\n")
         by_type = params_by_type(learned)
-    result = replay(args.devices, args.minutes, seed=args.seed, by_type=by_type)
+    result = replay(args.devices, args.minutes, seed=args.seed, by_type=by_type,
+                    site_event_every_minutes=args.site_events_every)
     print(result["per_kind"].to_string(index=False))
     print(f"\nreadings {result['readings']:,}  alerts {result['alerts']}  true {result['true_alerts']}  "
           f"false {result['false_alerts']}  precision {result['precision']:.1%}")
     print("alerts by kind:", result["alert_kinds"], " false by kind:", result["false_by_kind"])
+    if "site_events" in result:
+        print("site events:", result["site_events"])
 
 
 if __name__ == "__main__":

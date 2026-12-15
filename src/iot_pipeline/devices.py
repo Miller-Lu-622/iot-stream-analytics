@@ -17,6 +17,10 @@ Fleet-level problems:
 * ``outage``: every device at one site goes silent together for 60-120 s (a
   gateway or power failure), labelled like a dropout on each device
   (``SiteOutages``).
+* ``site_event``: one metric of every device at one site moves together by
+  4 noise standard deviations (each device's own), ramping up over a minute,
+  holding 90 s and ramping back (a cooling failure, a voltage sag). Too small
+  for any one device's detector; visible across the site (``SiteEvents``).
 * clock offset: a device's clock can run behind or ahead (``clock_offset_ms``),
   so its timestamps are off while its readings are otherwise normal.
 
@@ -39,7 +43,7 @@ import random
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from iot_pipeline import FAULT_KINDS, METRICS, OUTAGE
+from iot_pipeline import FAULT_KINDS, METRICS, OUTAGE, SITE_EVENT
 
 # metric -> (baseline, daily-cycle amplitude, noise std)
 PROFILES: dict[str, dict[str, tuple[float, float, float]]] = {
@@ -89,6 +93,31 @@ class FaultConfig:
     spike_sigma: tuple[float, float] = (8.0, 15.0)
 
 
+@dataclass(frozen=True)
+class _SiteShift:
+    metric: str
+    start_ms: int
+    ramp_ms: int
+    hold_ms: int
+    sigma: float  # signed, in noise standard deviations
+    fault_id: int
+
+    @property
+    def end_ms(self) -> int:
+        return self.start_ms + 2 * self.ramp_ms + self.hold_ms
+
+    def share(self, now_ms: int) -> float:
+        """How much of the full shift applies at ``now_ms`` (0 to 1)."""
+        t = now_ms - self.start_ms
+        if t < 0 or t >= 2 * self.ramp_ms + self.hold_ms:
+            return 0.0
+        if t < self.ramp_ms:
+            return t / self.ramp_ms
+        if t < self.ramp_ms + self.hold_ms:
+            return 1.0
+        return 1.0 - (t - self.ramp_ms - self.hold_ms) / self.ramp_ms
+
+
 @dataclass
 class _ActiveFault:
     kind: str
@@ -128,6 +157,7 @@ class Device:
         self.seq = 0
         self.active: _ActiveFault | None = None
         self.clock_offset_ms = 0  # added to the timestamps this device reports
+        self.site_shift: _SiteShift | None = None
         self.quirks = {m: (QUIRKS.get((device_type, m), NO_QUIRKS) if quirks else NO_QUIRKS) for m in METRICS}
 
     def start_outage(self, until_ms: int, fault_id: int) -> None:
@@ -176,6 +206,13 @@ class Device:
                 return None
 
         values = {m: self._normal(m, now_ms) for m in METRICS}
+        shift = self.site_shift
+        shifted = 0.0
+        if shift is not None:
+            shifted = shift.share(now_ms)
+            values[shift.metric] += shift.sigma * shifted * self.profile[shift.metric][2]
+            if now_ms >= shift.end_ms:
+                self.site_shift = None
         fault = self.active
         if fault is not None:
             noise = self.profile[fault.metric][2]
@@ -193,6 +230,8 @@ class Device:
             if fault.remaining <= 0:
                 self.active = None
 
+        if label[0] == "" and shifted > 0:
+            label = (SITE_EVENT, shift.fault_id)
         self.seq += 1
         reading = {
             "device_id": self.device_id,
@@ -269,3 +308,46 @@ class SiteOutages:
         for d in self.by_site[site]:
             d.start_outage(until, self.next_fault_id())
         return site
+
+
+class SiteEvents:
+    """Now and then (on average once every ``every_minutes`` across the fleet)
+    one metric of every device at one site moves together: ``sigma`` noise
+    standard deviations of each device, ramping up over ``ramp_s``, holding
+    ``hold_s`` and ramping back down. A site has one event at a time."""
+
+    METRICS = ("temperature", "power")
+
+    def __init__(
+        self,
+        fleet: list[Device],
+        every_minutes: float,
+        sigma: float = 4.0,
+        ramp_s: float = 60.0,
+        hold_s: float = 90.0,
+        seed: int = 13,
+    ):
+        self.by_site: dict[str, list[Device]] = {}
+        for d in fleet:
+            self.by_site.setdefault(d.site, []).append(d)
+        self.every_ms = every_minutes * 60_000
+        self.sigma, self.ramp_ms, self.hold_ms = sigma, int(ramp_s * 1000), int(hold_s * 1000)
+        self.rng = random.Random(seed)
+        self.next_fault_id = fleet[0].next_fault_id if fleet else itertools.count(1).__next__
+        self.busy_until: dict[str, int] = {}
+
+    def tick(self, now_ms: int, step_ms: float) -> tuple[str, str, float] | None:
+        """Call once per simulator tick; returns (site, metric, sigma) of an event that just started."""
+        if self.every_ms <= 0 or self.rng.random() >= step_ms / self.every_ms:
+            return None
+        free = sorted(s for s in self.by_site if self.busy_until.get(s, 0) <= now_ms)
+        if not free:
+            return None
+        site = self.rng.choice(free)
+        metric = self.rng.choice(self.METRICS)
+        sigma = self.rng.choice((-1.0, 1.0)) * self.sigma
+        shift = _SiteShift(metric, now_ms, self.ramp_ms, self.hold_ms, sigma, self.next_fault_id())
+        for d in self.by_site[site]:
+            d.site_shift = shift
+        self.busy_until[site] = shift.end_ms + 60_000
+        return site, metric, sigma

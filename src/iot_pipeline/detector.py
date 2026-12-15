@@ -180,6 +180,16 @@ class DeviceDetector:
         s.slow = _ewma(s.slow, value, p.slow_alpha)
         return found
 
+    def level_gap(self, metric: str) -> float | None:
+        """How far the recent level (fast average) is from the long-run level (slow
+        average), in noise standard deviations; None while warming up or re-levelling.
+        One device's gap is noisy; many devices' gaps moving together is a site event."""
+        s = self.stats.get(metric)
+        if s is None or s.n < self.params.warmup or s.resync:
+            return None
+        std = max(math.sqrt(s.var), self.params.min_std.get(metric, 1e-9))
+        return (s.fast - s.slow) / std
+
     def observe_reading(self, reading: dict) -> list[Detection]:
         found: list[Detection] = []
         for metric in METRICS:

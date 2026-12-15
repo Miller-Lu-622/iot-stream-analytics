@@ -8,6 +8,8 @@
 * Delay is how far into an episode the first alert came, in event time.
 * ``outage`` episodes (a whole site down) are scored like dropouts per device;
   ``evaluate_sites`` scores the site-level ``site_outage`` alerts.
+* ``site_event`` episodes (one metric moving across a site) are scored per
+  site by ``evaluate_site_events`` against ``site_event`` alerts.
 """
 from __future__ import annotations
 
@@ -147,4 +149,46 @@ def evaluate_sites(
         "alerts": len(scored),
         "true_alerts": int(true_alerts),
         "precision": (true_alerts / len(scored)) if len(scored) else None,
+    }
+
+
+def evaluate_site_events(
+    events: pd.DataFrame,
+    alerts: pd.DataFrame,
+    *,
+    grace_ms: int = 120_000,  # gateway sites' readings reach Spark up to ~75 s late
+    precision_window: tuple[int, int] | None = None,
+    all_events: pd.DataFrame | None = None,
+) -> dict:
+    """``events``: one row per site event (site, first_ms, last_ms: first and last
+    labelled reading). ``alerts``: firing ``site_event`` alerts (site, event_ms).
+    An event is caught by an alert for its site between its start and
+    ``grace_ms`` after its end; an alert is true if it falls in such a span of
+    any event in ``all_events`` (default ``events``), so an alert for an event
+    that began before the scored window is not counted false."""
+    known = events if all_events is None else all_events
+    alerts = alerts if not alerts.empty else pd.DataFrame(columns=["site", "event_ms"])
+    caught, delays = 0, []
+    for site, t0, t1 in zip(events["site"], events["first_ms"], events["last_ms"], strict=True):
+        hit = alerts[(alerts["site"] == site) & (alerts["event_ms"] >= t0) & (alerts["event_ms"] <= t1 + grace_ms)]
+        if len(hit):
+            caught += 1
+            delays.append((hit["event_ms"].min() - t0) / 1000.0)
+    scored = alerts
+    if precision_window is not None:
+        lo, hi = precision_window
+        scored = alerts[(alerts["event_ms"] >= lo) & (alerts["event_ms"] <= hi)]
+    true_alerts = sum(
+        bool(((known["site"] == s) & (known["first_ms"] <= t) & (known["last_ms"] + grace_ms >= t)).any())
+        for s, t in zip(scored["site"], scored["event_ms"], strict=True)
+    )
+    n = len(events)
+    return {
+        "events": n,
+        "caught": caught,
+        "recall": caught / n if n else None,
+        "median_delay_s": float(pd.Series(delays).median()) if delays else None,
+        "alerts": len(scored),
+        "true_alerts": int(true_alerts),
+        "precision": true_alerts / len(scored) if len(scored) else None,
     }
