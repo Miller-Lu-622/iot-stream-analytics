@@ -30,7 +30,7 @@ class StreamConfig:
     trigger_anomalies: str = _env("TRIGGER_ANOMALIES", "5 seconds")
     trigger_aggregates: str = _env("TRIGGER_AGGREGATES", "10 seconds")
     offline_after_ms: int = int(float(_env("OFFLINE_AFTER_SECONDS", "30")) * 1000)
-    raw_path: str = _env("RAW_PATH", "")  # e.g. hdfs://namenode:8020/iot/raw/readings; empty = don't archive
+    lake: bool = _env("LAKE", "0") == "1"  # archive every reading to the Iceberg table lake.iot.readings
     trigger_raw: str = _env("TRIGGER_RAW", "30 seconds")
     landing_path: str = _env("LANDING_PATH", "")  # gateway files, e.g. hdfs://namenode:8020/iot/landing
     landed_path: str = _env("LANDED_PATH", "hdfs://namenode:8020/iot/landed")  # where read files are moved
@@ -45,7 +45,7 @@ class StreamConfig:
             "pipeline": parse_interval(self.trigger_pipeline),
             "anomalies": parse_interval(self.trigger_anomalies),
             "aggregates": parse_interval(self.trigger_aggregates),
-            "raw_to_hdfs": parse_interval(self.trigger_raw),
+            "raw_to_lake": parse_interval(self.trigger_raw),
             "files_to_kafka": parse_interval(self.trigger_files),
         }
 

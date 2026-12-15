@@ -5,9 +5,11 @@ A real-time sensor analytics pipeline: simulated IoT devices publish to **Kafka*
 **HDFS**),
 **Spark Structured Streaming** aggregates the readings and detects anomalies per
 device, results land in **InfluxDB**, and **Grafana** shows the fleet, the alerts
-and the pipeline's own health. Every raw reading is also archived to **HDFS** as
-Parquet, where a **Spark batch job** checks each minute of data independently of
-the stream. Both Spark jobs run on a small **Spark standalone cluster** (a
+and the pipeline's own health. Every raw reading is also appended to an
+**Apache Iceberg** table on **HDFS**, where a **Spark batch job** checks each
+minute of data independently of the stream, keeps per-minute and per-hour
+rollups up to date with `MERGE INTO`, and maintains the table (compaction,
+snapshot expiry, retention). Both Spark jobs run on a small **Spark standalone cluster** (a
 master and two workers), so executors, shuffles and lost workers are real. One
 `docker compose up` starts all of it.
 
@@ -31,10 +33,10 @@ flowchart LR
     det --> influx
     det -->|alerts| kafka
     pipe --> influx
-    kafka --> raw["raw archive<br/>Parquet by date/hour"]
-    raw --> hdfs[(HDFS)]
-    hdfs --> batch["Spark batch job<br/>every minute"]
-    batch -->|per-site minute reports| hdfs
+    kafka --> raw["raw_to_lake<br/>append every 30 s"]
+    raw --> lake[("Iceberg on HDFS<br/>readings, by hour")]
+    lake --> batch["Spark batch job<br/>every minute"]
+    batch -->|"MERGE: site_minute, site_hour<br/>compact, expire, retain"| lake
     batch --> influx
     influx --> grafana["Grafana"]
 ```
@@ -49,10 +51,11 @@ flowchart LR
 | Anomaly detection | `applyInPandasWithState` keeps a detector per device in Spark's state store. Alerts go to InfluxDB and to a Kafka `alerts` topic. |
 | Offline devices | A processing-time timeout on the per-device state raises an `offline` alert when a device is quiet for 30 s. |
 | Self-monitoring | A `StreamingQueryListener` writes Spark's progress (rows/s, batch duration, state size) for every query; a third query records throughput and event-to-Spark latency per micro-batch. |
-| Raw archive | A fourth streaming query writes every reading (with its Kafka partition and offset) to HDFS as Parquet, partitioned by event date and hour, every 30 s. Spark checkpoints live on HDFS too. |
-| Batch layer | A separate Spark job wakes every minute, finds the minutes that are complete (event time at least 2 minutes old), reads only the matching hour partitions and writes a per-site report for each minute: readings, devices, completeness against the expected rate, late readings and duplicates. |
+| Lake | A fourth streaming query appends every reading (with its Kafka partition and offset) to the Iceberg table `lake.iot.readings` on HDFS every 30 s, with hidden partitioning by hour of event time. Each append is one snapshot, so the table can be read as of any recent moment (`FOR TIMESTAMP AS OF`). Spark checkpoints live on HDFS too. |
+| Batch layer | A separate Spark job wakes every minute, finds the minutes that are complete (event time at least 2 minutes old), reads them with an event-time filter (Iceberg prunes the hour partitions) and computes a per-site report for each minute: readings, devices, completeness against the expected rate, late readings and duplicates. Reports are upserted into `lake.iot.site_minute` and rolled up into `lake.iot.site_hour` with `MERGE INTO`, so re-running a minute changes nothing. |
+| Lake upkeep | Every 10 minutes the batch job compacts the small files of closed hours (`rewrite_data_files`), deletes readings older than 6 hours, and expires snapshots older than 30 minutes, keeping the last 5. |
 | Pipeline checks | The pipeline watches itself: a query whose batches take longer than its trigger, device clocks that are off, a high share of late readings, sites sending too little data (batch layer), and whole sites going offline. Many `offline` alerts from one site are rolled up into one `site_outage` alert. See [Pipeline checks](#pipeline-checks). |
-| Spark cluster | A standalone master and two workers (3 cores each). The stream job gets two 2-core executors, one per worker. The per-minute batch job runs in its own driver (`local[1]`): it is busy about 4 s a minute, which does not pay for an executor JVM in a 7 GB stack (`BATCH_MASTER=spark://spark-master:7077` sends it to the cluster). State and checkpoints are on HDFS, so any executor can pick up any partition. A driver thread reads Spark's REST API every 30 s for executor memory, GC share and failed tasks, and the master's status for live workers. A query that fails is restarted from its checkpoint by the driver; the others keep running. |
+| Spark cluster | A standalone master and two workers (3 cores each). The stream job gets two 2-core executors, one per worker. The per-minute batch job runs in its own driver (`local[1]`): it is busy about 4-12 s a minute, which does not pay for an executor JVM in an 8 GB stack (`BATCH_MASTER=spark://spark-master:7077` sends it to the cluster). State and checkpoints are on HDFS, so any executor can pick up any partition. A driver thread reads Spark's REST API every 30 s for executor memory, GC share and failed tasks, and the master's status for live workers. A query that fails is restarted from its checkpoint by the driver; the others keep running. |
 | Dashboard | Grafana, provisioned from files: throughput, latency, per-site temperature, alerts by kind, an alert log next to the ground truth, and the batch layer (stream vs batch counts, completeness, batch lag). |
 
 ### Detection
@@ -137,15 +140,16 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
   --bootstrap-server kafka:9092 --topic alerts
 ```
 
-Look at HDFS and query the batch reports with Spark SQL:
+Look at HDFS and query the lake with Spark SQL:
 
 ```bash
-make hdfs-ls     # raw Parquet and report files on HDFS
-make sql         # latest per-site minute reports
+make hdfs-ls     # the lake's tables, gateway files and checkpoints on HDFS
+make sql         # latest per-site minute reports (lake.iot.site_minute)
+make lake        # snapshots, files per hour, and a query as of 5 minutes ago
 ```
 
 `make down` stops everything and keeps the data; `make clean` also deletes
-InfluxDB data, HDFS and Spark checkpoints.
+InfluxDB data, HDFS (the lake included) and Spark checkpoints.
 
 ## Results
 
@@ -198,6 +202,15 @@ alerts arrive after about 50 s. That is the price of a file a minute, and why
 the gateway path has its own watermark and offline rules. The laptop is near
 its limit here: the 7 GB VM runs with under 200 MB to spare.
 
+**With the Iceberg lake** (everything above plus the lake, 8 GB VM, 36
+minutes, no executor or driver lost, no process killed): recall 100% for every
+fault kind, precision 97.6%, Kafka event-to-Spark p95 6.3 s, alert latency
+median 5.2 s. The stream adds a 30-second snapshot to `readings`; by the end
+of an hour that is about 63 small files. The first upkeep after the hour
+closed rewrote those 63 files into 1 in 18 s, while the stream kept
+appending. Upkeep runs inside the hour (nothing to compact yet) take 2-9 s.
+The VM keeps about 800 MB free.
+
 **Losing a worker.** With the stream running, one of the two workers was
 killed for 2.5 minutes. Its executors were gone at once; `worker_down` fired
 22 s later. The stream kept going on the other worker's executor (2 cores
@@ -243,7 +256,15 @@ went wrong in three ways:
    killing the drivers. One aggregation query with a longer watermark
    replaced the two per-source ones, and smaller driver and Kafka heaps
    brought it back under budget.
-8. **A silence you can't time.** Gateway devices deliver a file a minute, so
+8. **Snapshot expiry hung, silently.** The batch job stopped logging right
+   at its first lake upkeep. A thread dump showed the driver inside Iceberg's
+   `expire_snapshots` procedure, waiting on a Spark stage; Spark's REST API
+   showed that stage with 6 of 11 tasks never launched while the only core sat
+   idle, and no error anywhere. The procedure lists unreferenced files with a
+   Spark job; the tables' metadata is small, so the job now expires snapshots
+   with Iceberg's table API in the driver instead. Adding the lake also took
+   the 7 GB VM past its limit (one executor killed), so the VM went to 8 GB.
+9. **A silence you can't time.** Gateway devices deliver a file a minute, so
    "no data for 30 s" is normal for them, and with a 3-minute limit their
    45-90 s dropouts went unnoticed (72% dropout recall). Their silences are
    now read from the data itself: when the next file shows a gap of over 30 s
@@ -264,7 +285,8 @@ src/iot_pipeline/
   replay.py       offline replay of simulator + detector
   report.py       run summary from InfluxDB
   schedule.py     which minutes the batch job should process
-  batch_job.py    per-minute batch job over the HDFS archive
+  batch_job.py    per-minute batch job over the lake: reports, rollups, upkeep
+  lake.py         Iceberg tables on HDFS: DDL, MERGE rollups, compaction, expiry
   checks.py       checks on the pipeline itself, site roll-up
   spark_metrics.py executor and worker metrics from Spark's REST API
   gateway.py      site gateways: a file a minute to HDFS through WebHDFS
@@ -282,7 +304,8 @@ pytest -q
 ```
 
 `make test-spark` runs the same tests inside the Spark image, which adds the
-ones that need Spark itself (the batch job's per-minute report).
+ones that need Spark itself (the batch job's per-minute report, and the lake:
+compaction, retention, snapshot expiry, and MERGE re-runs changing nothing).
 
 CI runs ruff, the tests (including the replay regression test) and builds the
 images.
@@ -312,12 +335,20 @@ images.
   query with the longer watermark does the same for less memory and CPU.)
   Gateway devices also get a 3-minute offline limit instead of 30 s, and the
   clock and late-data checks only look at readings sent straight to Kafka.
-- **Batch over the archive, not over Kafka**: the batch job only trusts a
+- **Batch over the lake, not over Kafka**: the batch job only trusts a
   minute once its event time is 2 minutes old (longer than the latest a reading
-  arrives), reads only that hour's partitions, and overwrites the minute's
-  partition, so re-running a minute is safe. A small state file on HDFS records
+  arrives), reads only that hour's partitions, and merges the minute's rows on
+  (site, minute), so re-running a minute is safe. A small state file on HDFS records
   the last minute done, so a restart carries on where it stopped and catches up
   at most an hour at a time.
+- **Why Iceberg rather than Parquet directories.** With plain Parquet the
+  batch job had to know the directory layout (`date=/hour=`), and re-running a
+  minute meant overwriting a whole partition. An Iceberg table hides the
+  layout (a filter on `event_time` is enough), commits are atomic snapshots,
+  and `MERGE INTO` updates just the rows of a minute. The cost is upkeep: a
+  stream that commits every 30 s makes small files and many snapshots, so the
+  batch job compacts closed hours (never the hour the stream is writing to, so
+  the two never conflict) and expires old snapshots.
 - **Stream vs batch** is a cross-check: two independent paths count the same
   readings. If they disagree, either the stream dropped data or the archive is
   incomplete.
@@ -333,7 +364,7 @@ images.
   makes real: executors on other machines, lost workers, and resource limits per
   application (`--total-executor-cores`). `SPARK_MASTER=local[*]` still runs everything in
   one process.
-- **Memory is budgeted**, because the whole stack has 7 GB: every JVM has an
+- **Memory is budgeted**, because the whole stack has 8 GB: every JVM has an
   explicit heap (Kafka 256 MB, HDFS daemons 256 MB, Spark daemons 256 MB,
   executors 512 MB), and the batch job runs without executors of its own. Executors spend about 3% of task time in GC (9% at worst).
 

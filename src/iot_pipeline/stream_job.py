@@ -9,9 +9,9 @@ Three streaming queries read the same Kafka topic:
   quiet raise an ``offline`` alert through a processing-time timeout.
 * ``pipeline``: per micro-batch throughput and event-to-Spark latency, plus the
   simulator's fault labels (ground truth for the detection report).
-* ``raw_to_hdfs`` (when ``RAW_PATH`` is set): every reading archived as Parquet,
-  partitioned by event date and hour, for the per-minute batch job
-  (``batch_job.py``) and ad hoc Spark SQL.
+* ``raw_to_lake`` (when ``LAKE=1``): every reading appended to the Iceberg
+  table ``lake.iot.readings`` on HDFS (``lake.py``), for the per-minute batch
+  job and ad hoc Spark SQL.
 
 A ``StreamingQueryListener`` writes Spark's own progress metrics (input and
 processed rows per second, batch duration, trigger load) for every query.
@@ -38,7 +38,7 @@ from pyspark.sql import functions as F
 from pyspark.sql.streaming import StreamingQueryListener
 from pyspark.sql.streaming.state import GroupStateTimeout
 
-from iot_pipeline import METRICS
+from iot_pipeline import METRICS, lake
 from iot_pipeline.checks import ClusterChecks, OpsAlert, SiteRollup, StreamChecks
 from iot_pipeline.config import StreamConfig
 from iot_pipeline.influx import InfluxSink
@@ -392,18 +392,16 @@ def main() -> None:
         )
 
     def start_raw():
+        # Appends to an Iceberg table: one commit (snapshot) per trigger, files partitioned
+        # by hour of event time. fanout: rows don't arrive sorted by partition.
         return (
-            readings.withColumn("date", F.date_format("event_time", "yyyy-MM-dd"))
-            .withColumn("hour", F.hour("event_time"))
-            .drop("event_time")
-            .writeStream.queryName("raw_to_hdfs")
-            .format("parquet")
-            .option("path", cfg.raw_path)
-            .option("checkpointLocation", f"{cfg.checkpoint_dir}/raw_to_hdfs")
-            .partitionBy("date", "hour")
+            readings.writeStream.queryName("raw_to_lake")
+            .format("iceberg")
             .outputMode("append")
+            .option("fanout-enabled", "true")
+            .option("checkpointLocation", f"{cfg.checkpoint_dir}/raw_to_lake")
             .trigger(processingTime=cfg.trigger_raw)
-            .start()
+            .toTable(lake.READINGS)
         )
 
     starters = {
@@ -413,8 +411,9 @@ def main() -> None:
     }
     if cfg.landing_path:
         starters["files_to_kafka"] = lambda: start_files_to_kafka(spark, cfg)
-    if cfg.raw_path:
-        starters["raw_to_hdfs"] = start_raw
+    if cfg.lake:
+        lake.create_tables(spark, (lake.READINGS,))
+        starters["raw_to_lake"] = start_raw
     running = {name: begin() for name, begin in starters.items()}
     log.info("streaming queries started")
     supervise(spark, running, starters, sink)

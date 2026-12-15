@@ -3,12 +3,9 @@ import pytest
 pyspark = pytest.importorskip("pyspark")  # runs where Spark is installed (the batch image)
 
 
-def test_site_size_uses_only_past_minutes():
-    from pyspark.sql import SparkSession
-
+def test_site_size_uses_only_past_minutes(spark):
     from iot_pipeline.batch_job import site_minute_report
 
-    spark = SparkSession.builder.master("local[1]").config("spark.ui.enabled", "false").getOrCreate()
     m = 60_000
     rows = []
     for minute in range(12):

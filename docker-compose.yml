@@ -118,7 +118,7 @@ services:
         set -e
         until hdfs dfsadmin -report 2>/dev/null | grep -q "Live datanodes (1)"; do sleep 2; done
         hdfs dfsadmin -safemode wait
-        hdfs dfs -mkdir -p /iot/raw /iot/reports /iot/state /iot/checkpoints /iot/landing /iot/landed
+        hdfs dfs -mkdir -p /iot/warehouse /iot/state /iot/checkpoints /iot/landing /iot/landed
         hdfs dfs -chmod -R 777 /iot
         hdfs dfs -ls /iot
     restart: "no"
@@ -216,7 +216,7 @@ services:
       OFFLINE_AFTER_SECONDS: ${OFFLINE_AFTER_SECONDS:-30}
       Z_THRESHOLD: ${Z_THRESHOLD:-5.0}
       CHECKPOINT_DIR: hdfs://namenode:8020/iot/checkpoints
-      RAW_PATH: hdfs://namenode:8020/iot/raw/readings
+      LAKE: "1"
       LANDING_PATH: hdfs://namenode:8020/iot/landing
       LANDED_PATH: hdfs://namenode:8020/iot/landed
       HADOOP_USER_NAME: spark
@@ -245,8 +245,6 @@ services:
         condition: service_healthy
     environment:
       <<: *influx-env
-      RAW_PATH: hdfs://namenode:8020/iot/raw/readings
-      REPORT_PATH: hdfs://namenode:8020/iot/reports/site_minute
       STATE_PATH: hdfs://namenode:8020/iot/state/batch_last_minute
       EXPECTED_HZ: ${RATE_HZ:-5}
       HADOOP_USER_NAME: spark

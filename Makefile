@@ -1,4 +1,4 @@
-.PHONY: up down logs test test-spark report clean hdfs-ls sql
+.PHONY: up down logs test test-spark report clean hdfs-ls sql lake
 
 up:            ## build and start everything
 	docker compose up -d --build
@@ -22,11 +22,20 @@ test-spark:    ## the tests that need Spark, inside the Spark image
 report:        ## summarise the last 5 minutes from InfluxDB
 	docker compose exec spark python3 -m iot_pipeline.report --minutes 5
 
-hdfs-ls:       ## what is on HDFS
-	docker compose exec namenode hdfs dfs -du -h /iot/raw/readings /iot/reports/site_minute
-	docker compose exec namenode hdfs dfs -ls /iot/raw/readings
+hdfs-ls:       ## what is on HDFS: the lake's tables, gateway files, checkpoints
+	docker compose exec namenode hdfs dfs -du -h /iot/warehouse/iot /iot/landing /iot/landed /iot/checkpoints
 
-sql:           ## latest per-minute batch report, straight from HDFS with Spark SQL
-	docker compose exec -w /tmp batch /opt/spark/bin/spark-sql --master local[1] -S -e \
-	  "SELECT minute, site, readings, devices, round(completeness, 4) AS completeness, late_readings, duplicates \
-	   FROM parquet.\`hdfs://namenode:8020/iot/reports/site_minute\` ORDER BY minute DESC, site LIMIT 16"
+SPARK_SQL = docker compose exec -w /tmp batch /opt/spark/bin/spark-sql --master local[1] -S -e
+
+sql:           ## latest per-minute site reports from the Iceberg lake
+	$(SPARK_SQL) "SELECT minute, site, readings, devices, round(completeness, 4) AS completeness, \
+	  late_readings, file_readings FROM lake.iot.site_minute ORDER BY minute DESC, site LIMIT 16"
+
+lake:          ## the readings table: snapshots, files per hour, and a query as of 5 minutes ago
+	$(SPARK_SQL) "SELECT committed_at, snapshot_id, operation, summary['added-data-files'] AS added_files \
+	  FROM lake.iot.readings.snapshots ORDER BY committed_at DESC LIMIT 8"
+	$(SPARK_SQL) "SELECT timestamp_seconds(partition.event_time_hour * 3600) AS hour, count(*) AS files, \
+	  round(sum(file_size_in_bytes) / 1048576, 1) AS mb FROM lake.iot.readings.files GROUP BY 1 ORDER BY 1"
+	$(SPARK_SQL) "SELECT count(*) AS readings_now FROM lake.iot.readings"
+	$(SPARK_SQL) "SELECT count(*) AS readings_5_min_ago FROM lake.iot.readings \
+	  FOR TIMESTAMP AS OF current_timestamp() - INTERVAL 5 MINUTES"
