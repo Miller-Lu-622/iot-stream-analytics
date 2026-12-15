@@ -14,12 +14,20 @@ Three streaming queries read the same Kafka topic:
   (``batch_job.py``) and ad hoc Spark SQL.
 
 A ``StreamingQueryListener`` writes Spark's own progress metrics (input and
-processed rows per second, batch duration) for every query.
+processed rows per second, batch duration, trigger load) for every query.
+
+Checks on the pipeline itself (``checks.py``) run alongside: a query falling
+behind its trigger, device clocks that are off, a high share of late readings,
+and many devices at one site going offline together, which is rolled up to one
+``site_outage`` alert (the per-device ``offline`` alerts that follow are kept
+in InfluxDB but not sent to the alerts topic). They are written to InfluxDB as
+``ops_alerts``.
 
     spark-submit run_stream.py
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
 from datetime import datetime
@@ -30,6 +38,7 @@ from pyspark.sql.streaming import StreamingQueryListener
 from pyspark.sql.streaming.state import GroupStateTimeout
 
 from iot_pipeline import METRICS
+from iot_pipeline.checks import OpsAlert, SiteRollup, StreamChecks
 from iot_pipeline.config import StreamConfig
 from iot_pipeline.influx import InfluxSink
 from iot_pipeline.lineproto import to_line
@@ -44,9 +53,24 @@ READING_SCHEMA = (
 )
 
 
+def ops_lines(alerts: list[OpsAlert]) -> list[str]:
+    for a in alerts:
+        (log.warning if a.state == "firing" else log.info)("%s %s %s: %s", a.check, a.state, a.subject, a.message)
+    return [
+        to_line(
+            "ops_alerts",
+            {"check": a.check, "subject": a.subject, "state": a.state},
+            {"value": float(a.value), "threshold": float(a.threshold), "message": a.message},
+            a.ts_ms,
+        )
+        for a in alerts
+    ]
+
+
 class ProgressToInflux(StreamingQueryListener):
-    def __init__(self, sink: InfluxSink):
+    def __init__(self, sink: InfluxSink, checks: StreamChecks):
         self.sink = sink
+        self.checks = checks
 
     def onQueryStarted(self, event):
         log.info("query started: %s", event.name)
@@ -67,7 +91,10 @@ class ProgressToInflux(StreamingQueryListener):
         if p.stateOperators:
             fields["state_rows"] = int(sum(op.numRowsTotal for op in p.stateOperators))
         try:
-            self.sink.write([to_line("spark_progress", {"query": p.name}, fields, ts_ms)])
+            load, alerts = self.checks.batch(p.name, fields["batch_ms"], ts_ms)
+            if load is not None:
+                fields["trigger_load"] = round(load, 3)
+            self.sink.write([to_line("spark_progress", {"query": p.name}, fields, ts_ms)] + ops_lines(alerts))
         except Exception:  # never let monitoring take the job down
             log.exception("could not write progress")
 
@@ -114,7 +141,27 @@ def main() -> None:
     )
     spark.sparkContext.setLogLevel("WARN")
     sink = InfluxSink(cfg.influx_url, cfg.influx_token, cfg.influx_org, cfg.influx_bucket)
-    spark.streams.addListener(ProgressToInflux(sink))
+    rules = cfg.check_rules()
+    stream_checks = StreamChecks(rules, cfg.trigger_ms())
+    sites = SiteRollup(rules)  # driver-side state: shared by the anomalies and pipeline queries
+    spark.streams.addListener(ProgressToInflux(sink, stream_checks))
+
+    def publish_site_alerts(alerts: list[OpsAlert]) -> None:
+        site_alerts = [a for a in alerts if a.check == "site_outage"]
+        if not site_alerts:
+            return
+        (
+            spark.createDataFrame(
+                [(a.subject, json.dumps({"kind": "site_outage", "site": a.subject, "state": a.state,
+                                         "event_ms": a.ts_ms, "devices": a.value, "message": a.message}))
+                 for a in site_alerts],
+                "key string, value string",
+            )
+            .write.format("kafka")
+            .option("kafka.bootstrap.servers", cfg.kafka_bootstrap)
+            .option("topic", cfg.alert_topic)
+            .save()
+        )
     readings = build_readings(spark, cfg)
 
     # ---- 1. windowed aggregates ------------------------------------------------
@@ -156,6 +203,10 @@ def main() -> None:
         if not rows:
             return
         written_ms = int(time.time() * 1000)
+        fired, folded = sites.offline(
+            [(r["site"], r["device_id"], r["event_ms"]) for r in rows if r["kind"] == "offline"], written_ms
+        )
+        to_send = [r for r in rows if not (r["kind"] == "offline" and r["device_id"] in folded)]
         lines = [
             to_line(
                 "anomalies",
@@ -180,9 +231,14 @@ def main() -> None:
                     written_ms,
                 )
             )
-        sink.write(lines)
+        lines.append(to_line("alert_routing", {}, {"sent": len(to_send), "folded": len(rows) - len(to_send)},
+                             written_ms))
+        sink.write(lines + ops_lines(fired))
+        publish_site_alerts(fired)
+        if not to_send:
+            return
         (
-            spark.createDataFrame(rows, ANOMALY_SCHEMA)
+            spark.createDataFrame(to_send, ANOMALY_SCHEMA)
             .select(F.col("device_id").alias("key"), F.to_json(F.struct("*")).alias("value"))
             .write.format("kafka")
             .option("kafka.bootstrap.servers", cfg.kafka_bootstrap)
@@ -192,7 +248,11 @@ def main() -> None:
 
     # ---- 3. throughput, latency and ground truth -------------------------------
     def write_pipeline(batch: DataFrame, batch_id: int) -> None:
-        batch = batch.select("device_id", "ts", "kafka_ts", "fault", "fault_id").persist()
+        batch = (
+            batch.select("device_id", "site", "ts", "kafka_ts", "fault", "fault_id")
+            .withColumn("offset_ms", F.expr("unix_millis(kafka_ts)") - F.col("ts"))
+            .persist()
+        )
         try:
             n = batch.count()  # materialise first, so latency covers reading from Kafka
             if n == 0:
@@ -201,10 +261,23 @@ def main() -> None:
             stats = batch.agg(
                 F.percentile_approx(F.lit(now_ms) - F.col("ts"), [0.5, 0.95, 0.99], 1000).alias("q"),
                 F.max(F.lit(now_ms) - F.col("ts")).alias("mx"),
-                F.percentile_approx(
-                    F.expr("unix_millis(kafka_ts)") - F.col("ts"), [0.5, 0.95], 1000
-                ).alias("produce"),
+                F.percentile_approx("offset_ms", [0.5, 0.95], 1000).alias("produce"),
+                F.avg(F.when(F.col("offset_ms") > rules.late_after_ms, 1.0).otherwise(0.0)).alias("late"),
             ).first()
+            # One small row per device (a few hundred) feeds both the clock check and the site roll-up.
+            per_device = (
+                batch.groupBy("site", "device_id")
+                .agg(F.percentile_approx("offset_ms", 0.5, 100).alias("offset"), F.count(F.lit(1)).alias("n"))
+                .collect()
+            )
+            off_clock = {r.device_id: float(r.offset) for r in per_device
+                         if r.n >= 5 and abs(r.offset) > rules.max_clock_offset_ms}
+            per_site: dict[str, int] = {}
+            for r in per_device:
+                per_site[r.site] = per_site.get(r.site, 0) + 1
+            alerts = stream_checks.ingest(float(stats.late), off_clock, now_ms)
+            site_changes = sites.devices_seen(per_site, now_ms)
+            publish_site_alerts(site_changes)
             lines = [
                 to_line(
                     "pipeline",
@@ -217,6 +290,8 @@ def main() -> None:
                         "lat_max_ms": float(stats.mx),
                         "produce_p50_ms": float(stats.produce[0]),
                         "produce_p95_ms": float(stats.produce[1]),
+                        "late_share": float(stats.late),
+                        "off_clock_devices": len(off_clock),
                         "batch_id": int(batch_id),
                     },
                     now_ms,
@@ -224,7 +299,7 @@ def main() -> None:
             ]
             faults = (
                 batch.where(F.col("fault") != "")
-                .groupBy("device_id", "fault", "fault_id")
+                .groupBy("device_id", "site", "fault", "fault_id")
                 .agg(F.min("ts").alias("first_ms"), F.max("ts").alias("last_ms"), F.count(F.lit(1)).alias("n"))
                 .collect()
             )
@@ -232,12 +307,12 @@ def main() -> None:
                 lines.append(
                     to_line(
                         "faults",
-                        {"device_id": f.device_id, "kind": f.fault},
+                        {"device_id": f.device_id, "site": f.site, "kind": f.fault},
                         {"fault_id": int(f.fault_id), "last_ms": int(f.last_ms), "readings": int(f.n)},
                         int(f.first_ms),
                     )
                 )
-            sink.write(lines)
+            sink.write(lines + ops_lines(alerts + site_changes))
         finally:
             batch.unpersist()
 

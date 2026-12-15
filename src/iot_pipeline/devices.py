@@ -11,6 +11,14 @@ Fault kinds:
 * ``stuck``: one metric repeats the same value (a frozen sensor).
 * ``dropout``: the device goes silent for 45-90 s. The first reading after
   the gap carries the label, since there are no readings during it.
+
+Fleet-level problems:
+
+* ``outage``: every device at one site goes silent together for 60-120 s (a
+  gateway or power failure), labelled like a dropout on each device
+  (``SiteOutages``).
+* clock offset: a device's clock can run behind or ahead (``clock_offset_ms``),
+  so its timestamps are off while its readings are otherwise normal.
 """
 from __future__ import annotations
 
@@ -20,7 +28,7 @@ import random
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from iot_pipeline import FAULT_KINDS, METRICS
+from iot_pipeline import FAULT_KINDS, METRICS, OUTAGE
 
 # metric -> (baseline, daily-cycle amplitude, noise std)
 PROFILES: dict[str, dict[str, tuple[float, float, float]]] = {
@@ -93,6 +101,11 @@ class Device:
         self.phase = rng.uniform(0, 2 * math.pi)
         self.seq = 0
         self.active: _ActiveFault | None = None
+        self.clock_offset_ms = 0  # added to the timestamps this device reports
+
+    def start_outage(self, until_ms: int, fault_id: int) -> None:
+        """Go silent until ``until_ms`` because the whole site is down."""
+        self.active = _ActiveFault(kind=OUTAGE, fault_id=fault_id, metric="", until_ms=until_ms)
 
     def _normal(self, metric: str, now_ms: int) -> float:
         base, amplitude, noise = self.profile[metric]
@@ -121,10 +134,10 @@ class Device:
     def reading(self, now_ms: int) -> dict | None:
         """The reading at ``now_ms``, or None while the device is silent."""
         label = ("", -1)
-        if self.active is not None and self.active.kind == "dropout":
+        if self.active is not None and self.active.kind in ("dropout", OUTAGE):
             if now_ms < self.active.until_ms:
                 return None
-            label = ("dropout", self.active.fault_id)
+            label = (self.active.kind, self.active.fault_id)
             self.active = None
         elif self.active is None and self.rng.random() < self.faults.rate:
             self._start_fault(now_ms)
@@ -154,7 +167,7 @@ class Device:
             "device_id": self.device_id,
             "site": self.site,
             "device_type": self.device_type,
-            "ts": now_ms,
+            "ts": now_ms + self.clock_offset_ms,
             "seq": self.seq,
             "fault": label[0],
             "fault_id": label[1],
@@ -186,3 +199,38 @@ def build_fleet(
             )
         )
     return fleet
+
+
+class SiteOutages:
+    """Takes a whole site offline now and then: on average once every
+    ``every_minutes`` across the fleet, for ``seconds`` (a range)."""
+
+    def __init__(
+        self,
+        fleet: list[Device],
+        every_minutes: float,
+        seconds: tuple[float, float] = (60.0, 120.0),
+        seed: int = 11,
+    ):
+        self.by_site: dict[str, list[Device]] = {}
+        for d in fleet:
+            self.by_site.setdefault(d.site, []).append(d)
+        self.every_ms = every_minutes * 60_000
+        self.seconds = seconds
+        self.rng = random.Random(seed)
+        self.next_fault_id = fleet[0].next_fault_id if fleet else itertools.count(1).__next__
+        self.down_until: dict[str, int] = {}
+
+    def tick(self, now_ms: int, step_ms: float) -> str | None:
+        """Call once per simulator tick; returns the site that just went down, if any."""
+        if self.every_ms <= 0 or self.rng.random() >= step_ms / self.every_ms:
+            return None
+        up = sorted(s for s in self.by_site if self.down_until.get(s, 0) <= now_ms)
+        if not up:
+            return None
+        site = self.rng.choice(up)
+        until = now_ms + int(1000 * self.rng.uniform(*self.seconds))
+        self.down_until[site] = until
+        for d in self.by_site[site]:
+            d.start_outage(until, self.next_fault_id())
+        return site

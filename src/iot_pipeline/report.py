@@ -21,7 +21,7 @@ import pandas as pd
 from influxdb_client import InfluxDBClient
 
 from iot_pipeline.config import StreamConfig
-from iot_pipeline.evaluation import evaluate
+from iot_pipeline.evaluation import evaluate, evaluate_sites
 
 LOOKBACK_MS = 5 * 60_000
 
@@ -57,6 +57,8 @@ def build_report(cfg: StreamConfig, minutes: float, label: str) -> str:
         lookback_ms = start_ms - LOOKBACK_MS
         faults = query(client, cfg, "faults", lookback_ms, stop_ms)
         anomalies = query(client, cfg, "anomalies", lookback_ms, stop_ms)
+        ops = query(client, cfg, "ops_alerts", lookback_ms, stop_ms)
+        routing = query(client, cfg, "alert_routing", start_ms, stop_ms)
 
     seconds = (stop_ms - start_ms) / 1000
     out = [f"### {label}", "", f"Window: {_iso(start_ms)} to {_iso(stop_ms)} ({seconds:.0f} s)", ""]
@@ -77,6 +79,8 @@ def build_report(cfg: StreamConfig, minutes: float, label: str) -> str:
         for name, rows in progress.groupby("query"):
             out.append(f"| Spark `{name}`: processed rows/s (median) | {rows['processed_rps'].median():,.0f} |")
             out.append(f"| Spark `{name}`: batch duration p95 | {rows['batch_ms'].quantile(0.95):,.0f} ms |")
+            if "trigger_load" in rows:
+                out.append(f"| Spark `{name}`: trigger load max | {rows['trigger_load'].max():.2f} |")
     out.append("")
 
     seen_faults = None
@@ -104,6 +108,28 @@ def build_report(cfg: StreamConfig, minutes: float, label: str) -> str:
     precision = f"{result['precision']:.1%}" if result["precision"] is not None else "-"
     out += ["", f"Alerts: {result['alerts']}, true: {result['true_alerts']}, "
                 f"false: {result['false_alerts']}, precision: {precision}", ""]
+
+    firing = ops[ops["state"] == "firing"] if not ops.empty else ops
+    if not faults.empty and "site" in faults:
+        outages = faults.loc[faults["kind"] == "outage", ["site", "first_ms"]]
+        site_alerts = (
+            firing[firing["check"] == "site_outage"].rename(columns={"subject": "site", "time_ms": "event_ms"})
+            if not firing.empty else pd.DataFrame(columns=["site", "event_ms"])
+        )
+        s = evaluate_sites(outages, site_alerts[["site", "event_ms"]], precision_window=(start_ms, stop_ms))
+        if s["outages"] or s["alerts"]:
+            recall = f"{s['recall']:.0%}" if s["recall"] is not None else "-"
+            prec = f"{s['precision']:.0%}" if s["precision"] is not None else "-"
+            out.append(f"Site outages: {s['outages']}, caught {s['caught']} ({recall}); "
+                       f"site alerts {s['alerts']}, true {s['true_alerts']} ({prec}).")
+    if not routing.empty:
+        sent, held = int(routing["sent"].sum()), int(routing["folded"].sum())
+        out.append(f"Device alerts sent to Kafka: {sent:,}; folded into site alerts: {held:,}.")
+    if not firing.empty:
+        in_window = firing[firing["time_ms"] >= start_ms]
+        counts = in_window.groupby("check").size().to_dict()
+        out.append("Ops alerts fired: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none") + ".")
+    out.append("")
     return "\n".join(out)
 
 

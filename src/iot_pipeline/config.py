@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from iot_pipeline.checks import CheckRules, parse_interval
 from iot_pipeline.detector import DetectorParams
 
 
@@ -32,6 +33,27 @@ class StreamConfig:
     raw_path: str = _env("RAW_PATH", "")  # e.g. hdfs://namenode:8020/iot/raw/readings; empty = don't archive
     trigger_raw: str = _env("TRIGGER_RAW", "30 seconds")
 
+    def trigger_ms(self) -> dict[str, int]:
+        return {
+            "pipeline": parse_interval(self.trigger_pipeline),
+            "anomalies": parse_interval(self.trigger_anomalies),
+            "aggregates": parse_interval(self.trigger_aggregates),
+            "raw_to_hdfs": parse_interval(self.trigger_raw),
+        }
+
+    @staticmethod
+    def check_rules() -> CheckRules:
+        return CheckRules(
+            max_trigger_load=float(_env("MAX_TRIGGER_LOAD", "1.0")),
+            slow_batches=int(_env("SLOW_BATCHES", "3")),
+            max_clock_offset_ms=float(_env("MAX_CLOCK_OFFSET_SECONDS", "5")) * 1000,
+            max_late_share=float(_env("MAX_LATE_SHARE", "0.05")),
+            min_completeness=float(_env("MIN_COMPLETENESS", "0.8")),
+            site_window_ms=int(float(_env("SITE_WINDOW_SECONDS", "60")) * 1000),
+            site_min_devices=int(_env("SITE_MIN_DEVICES", "5")),
+            site_min_share=float(_env("SITE_MIN_SHARE", "0.3")),
+        )
+
     @staticmethod
     def detector_params() -> DetectorParams:
         return DetectorParams(
@@ -53,4 +75,7 @@ class SimulatorConfig:
     fault_rate: float = float(_env("FAULT_RATE", "0.0005"))
     late_fraction: float = float(_env("LATE_FRACTION", "0.005"))
     seed: int = int(_env("SEED", "7"))
+    site_outage_every_minutes: float = float(_env("SITE_OUTAGE_EVERY_MINUTES", "10"))  # 0 = never
+    clock_offset_devices: int = int(_env("CLOCK_OFFSET_DEVICES", "0"))
+    clock_offset_seconds: float = float(_env("CLOCK_OFFSET_SECONDS", "-40"))  # negative = clock behind
     stats_every_s: float = float(_env("STATS_EVERY_SECONDS", "10"))

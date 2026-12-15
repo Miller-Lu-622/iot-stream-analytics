@@ -44,6 +44,7 @@ flowchart LR
 | Self-monitoring | A `StreamingQueryListener` writes Spark's progress (rows/s, batch duration, state size) for every query; a third query records throughput and event-to-Spark latency per micro-batch. |
 | Raw archive | A fourth streaming query writes every reading (with its Kafka partition and offset) to HDFS as Parquet, partitioned by event date and hour, every 30 s. Spark checkpoints live on HDFS too. |
 | Batch layer | A separate Spark job wakes every minute, finds the minutes that are complete (event time at least 2 minutes old), reads only the matching hour partitions and writes a per-site report for each minute: readings, devices, completeness against the expected rate, late readings and duplicates. |
+| Pipeline checks | The pipeline watches itself: a query whose batches take longer than its trigger, device clocks that are off, a high share of late readings, sites sending too little data (batch layer), and whole sites going offline. Many `offline` alerts from one site are rolled up into one `site_outage` alert. See [Pipeline checks](#pipeline-checks). |
 | Dashboard | Grafana, provisioned from files: throughput, latency, per-site temperature, alerts by kind, an alert log next to the ground truth, and the batch layer (stream vs batch counts, completeness, batch lag). |
 
 ### Detection
@@ -65,6 +66,32 @@ spike: the detector re-syncs and the drift rule takes over, and a level that
 lasts 2 minutes is accepted as the new normal. Readings that arrive out of order
 are left out of detection (the windowed aggregates still count them). The detector is plain Python (`src/iot_pipeline/detector.py`),
 so it is unit tested and can be replayed without Kafka or Spark.
+
+### Pipeline checks
+
+Device alerts say a sensor looks wrong. These say the pipeline, or a whole
+site, looks wrong, which needs a different person and a different fix. They are
+written to InfluxDB as `ops_alerts` and shown in their own dashboard row
+(`src/iot_pipeline/checks.py`, plain Python and unit tested).
+
+| Check | Rule | Fed by |
+|---|---|---|
+| `query_lagging` | a query's batch time / trigger interval > 1 for 3 batches in a row | Spark progress listener |
+| `clock_offset` | a device's median (Kafka time - event time) beyond ±5 s for 2 batches | pipeline query |
+| `late_data` | more than 5% of readings arrive over 2 s after their event time, 2 batches in a row | pipeline query |
+| `low_completeness` | a site delivered under 80% of the readings its devices should have sent in a minute | batch job on HDFS |
+| `site_outage` | within 60 s, at least 5 devices and 30% of a site's devices went offline | anomalies query |
+
+Every check fires once and resolves once instead of repeating every batch.
+While a site outage is open, the per-device `offline` alerts that follow are
+still stored but not sent to the Kafka `alerts` topic: a consumer gets one
+alert for the site rather than 25. The outage resolves when 80% of the site's
+devices report again.
+
+The simulator takes a random site offline for 60-120 s about every 10 minutes
+(`SITE_OUTAGE_EVERY_MINUTES`), and can run some device clocks off
+(`CLOCK_OFFSET_DEVICES=2 CLOCK_OFFSET_SECONDS=-40`), so these checks are
+measured against ground truth like the detector is.
 
 ## Run it
 
@@ -110,26 +137,32 @@ InfluxDB data, HDFS and Spark checkpoints.
 
 ## Results
 
-Measured on a laptop (Apple silicon, Docker VM with 4 CPUs and 6 GB), 200
-devices at 5 Hz = 1,000 readings/s, after a few minutes of warm-up, 5-minute
-window, using `make report`:
+Measured on a laptop (Apple silicon, Docker VM with 4 CPUs and 7 GB), 200
+devices at 5 Hz = 1,000 readings/s, with the HDFS archive, the batch job and
+the pipeline checks all running, a 20-minute window after warm-up, using
+`make report`:
 
 | | |
 |---|---|
-| Readings processed | 973/s (all of them; the shortfall from 1,000 is the window edges) |
-| Event-to-Spark latency | p50 3.1 s, p95 5.3 s, worst batch p99 6.7 s |
-| Alert latency (event to InfluxDB) | median 4.6 s, max 6.2 s |
-| Spark batch duration (p95) | 1.8-2.1 s against 5-10 s triggers |
-| Spark capacity per query | 3,800-6,000 rows/s, about 4-6x the load |
+| Readings processed | 965/s (all of them, minus a site that was down for 2 minutes) |
+| Event-to-Spark latency | p50 3.8 s, p95 6.0 s, worst batch p99 9.2 s |
+| Alert latency (event to InfluxDB) | median 4.5 s, max 8.3 s |
+| Spark batch duration (p95) | 3.2-5.2 s against 5-10 s triggers |
+| Headroom | at 5,000 readings/s the pipeline query lagged its trigger once, for 8 s |
 
 | Fault | Episodes | Caught | Recall | Median delay (event time) |
 |---|---|---|---|---|
-| spike | 49 | 49 | 100% | 0 s |
-| drift | 31 | 31 | 100% | 15 s |
-| stuck | 20 | 20 | 100% | 5 s |
-| dropout | 24 | 24 | 100% | - |
+| spike | 217 | 214 | 98.6% | 0 s |
+| drift | 132 | 132 | 100% | 18 s |
+| stuck | 93 | 93 | 100% | 5 s |
+| dropout | 80 | 80 | 100% | - |
+| outage (per device) | 25 | 25 | 100% | - |
 
-127 alerts, 125 true: **precision 98.4%**.
+571 device alerts, 555 true: **precision 97.2%**. The site outage in the window
+was caught as one `site_outage` alert 35 s after the site went quiet; the 25
+per-device `offline` alerts behind it were kept off the alerts topic, and the
+batch layer flagged the site's minute at 4% completeness. Running two device
+clocks 40 s slow raised `clock_offset` for exactly those two devices.
 
 The same detector replayed offline (`python -m iot_pipeline.replay --devices 60
 --minutes 30`, 540,000 readings, late readings and a mid-stream start included)
@@ -164,6 +197,11 @@ went wrong in three ways:
    emulation and the NameNode took over 10 minutes to start. Hadoop is pure
    Java, so the project builds its own small image from a JRE and the release
    tarball, which starts in seconds on either architecture.
+5. **Gaps confuse a detector.** After a site came back from a 2-minute outage
+   its temperatures had moved with the daily cycle, and the detector compared
+   them with the level from before the gap: a burst of false drift alerts
+   (precision fell to 94.5%). After a silence of over 30 s the detector now
+   takes the first value back as the level and keeps its noise estimate.
 
 ## Layout
 
@@ -180,6 +218,7 @@ src/iot_pipeline/
   report.py       run summary from InfluxDB
   schedule.py     which minutes the batch job should process
   batch_job.py    per-minute batch job over the HDFS archive
+  checks.py       checks on the pipeline itself, site roll-up
 docker/           Spark, simulator and Hadoop images
 hadoop/           HDFS configuration
 grafana/          provisioned data source and dashboard
@@ -193,7 +232,10 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-CI runs ruff, the tests (including the replay regression test) and builds both
+`make test-spark` runs the same tests inside the Spark image, which adds the
+ones that need Spark itself (the batch job's per-minute report).
+
+CI runs ruff, the tests (including the replay regression test) and builds the
 images.
 
 ## Design notes

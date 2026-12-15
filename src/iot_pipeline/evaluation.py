@@ -6,12 +6,16 @@
 * Precision is per alert: an alert is true if it was raised on a faulty
   reading, or (for ``offline``) if it falls inside a real dropout.
 * Delay is how far into an episode the first alert came, in event time.
+* ``outage`` episodes (a whole site down) are scored like dropouts per device;
+  ``evaluate_sites`` scores the site-level ``site_outage`` alerts.
 """
 from __future__ import annotations
 
 import pandas as pd
 
-from iot_pipeline import FAULT_KINDS
+from iot_pipeline import FAULT_KINDS, OUTAGE
+
+SILENT_KINDS = ("dropout", OUTAGE)
 
 
 def episodes_from_faults(faults: pd.DataFrame) -> pd.DataFrame:
@@ -26,7 +30,7 @@ def episodes_from_faults(faults: pd.DataFrame) -> pd.DataFrame:
 
 def _dropout_match(offline: pd.DataFrame, episodes: pd.DataFrame, lookback_ms: int) -> pd.Series:
     """For each offline alert, whether a dropout on that device ended within lookback after it."""
-    drops = episodes[episodes["kind"] == "dropout"]
+    drops = episodes[episodes["kind"].isin(SILENT_KINDS)]
     matched = []
     for device, event_ms in zip(offline["device_id"], offline["event_ms"], strict=True):
         ends = drops.loc[drops["device_id"] == device, "first_ms"]
@@ -55,10 +59,11 @@ def evaluate(
     first_alert = point[point["fault_id"] >= 0].groupby("fault_id")["event_ms"].min()
 
     rows = []
-    for kind in FAULT_KINDS:
+    kinds = list(FAULT_KINDS) + ([OUTAGE] if (episodes["kind"] == OUTAGE).any() else [])
+    for kind in kinds:
         ep = episodes[episodes["kind"] == kind]
         delay = None
-        if kind == "dropout":
+        if kind in SILENT_KINDS:
             caught = [
                 bool(((offline["device_id"] == d) & (offline["event_ms"] <= t)
                       & (offline["event_ms"] >= t - dropout_lookback_ms)).any())
@@ -97,4 +102,49 @@ def evaluate(
         "true_alerts": true_alerts,
         "false_alerts": alerts - true_alerts,
         "precision": (true_alerts / alerts) if alerts else None,
+    }
+
+
+def evaluate_sites(
+    outages: pd.DataFrame,
+    site_alerts: pd.DataFrame,
+    *,
+    lookback_ms: int = 180_000,
+    precision_window: tuple[int, int] | None = None,
+) -> dict:
+    """Site-level scoring.
+
+    ``outages``: per-device outage episodes (site, first_ms = when the device
+    came back). Devices of one outage come back on the same tick, so one
+    (site, first_ms) is one site outage. ``site_alerts``: firing
+    ``site_outage`` alerts (site, event_ms). An outage is caught if its site got
+    an alert in the ``lookback_ms`` before it ended; an alert is true if it
+    belongs to some outage.
+    """
+    if outages.empty:
+        events = pd.DataFrame(columns=["site", "first_ms", "devices"])
+    else:
+        events = outages.groupby(["site", "first_ms"], as_index=False).agg(devices=("first_ms", "size"))
+    alerts = site_alerts if not site_alerts.empty else pd.DataFrame(columns=["site", "event_ms"])
+
+    def covers(site, t0, t1):
+        a = alerts[alerts["site"] == site]
+        return bool(((a["event_ms"] >= t0) & (a["event_ms"] <= t1)).any())
+
+    caught = [covers(s, t - lookback_ms, t) for s, t in zip(events["site"], events["first_ms"], strict=True)]
+    scored = alerts
+    if precision_window is not None:
+        lo, hi = precision_window
+        scored = alerts[(alerts["event_ms"] >= lo) & (alerts["event_ms"] <= hi)]
+    true_alerts = sum(
+        bool(((events["site"] == s) & (events["first_ms"] >= t) & (events["first_ms"] <= t + lookback_ms)).any())
+        for s, t in zip(scored["site"], scored["event_ms"], strict=True)
+    )
+    return {
+        "outages": len(events),
+        "caught": int(sum(caught)),
+        "recall": (sum(caught) / len(events)) if len(events) else None,
+        "alerts": len(scored),
+        "true_alerts": int(true_alerts),
+        "precision": (true_alerts / len(scored)) if len(scored) else None,
     }

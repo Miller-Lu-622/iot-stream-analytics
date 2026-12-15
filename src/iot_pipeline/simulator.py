@@ -18,7 +18,7 @@ import time
 from confluent_kafka import Producer
 
 from iot_pipeline.config import SimulatorConfig
-from iot_pipeline.devices import FaultConfig, build_fleet
+from iot_pipeline.devices import FaultConfig, SiteOutages, build_fleet
 
 log = logging.getLogger("simulator")
 
@@ -27,6 +27,10 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     cfg = SimulatorConfig()
     fleet = build_fleet(cfg.devices, cfg.sites, seed=cfg.seed, faults=FaultConfig(rate=cfg.fault_rate))
+    outages = SiteOutages(fleet, cfg.site_outage_every_minutes, seed=cfg.seed + 2)
+    for device in fleet[-cfg.clock_offset_devices:] if cfg.clock_offset_devices > 0 else []:
+        device.clock_offset_ms = int(cfg.clock_offset_seconds * 1000)
+        log.info("%s clock off by %+.0fs", device.device_id, cfg.clock_offset_seconds)
     producer = Producer(
         {
             "bootstrap.servers": cfg.kafka_bootstrap,
@@ -67,6 +71,9 @@ def main() -> None:
     while not stopping:
         now_ms = int(time.time() * 1000)
         mono = time.monotonic()
+        down = outages.tick(now_ms, interval * 1000)
+        if down:
+            log.info("site outage: %s until %d", down, outages.down_until[down])
         for device in fleet:
             reading = device.reading(now_ms)
             if reading is None:
@@ -99,7 +106,7 @@ def main() -> None:
         if pause > 0:
             time.sleep(pause)
         elif pause < -1.0:
-            log.warning("falling behind by %.1fs; lower DEVICES or RATE_HZ", -pause)
+            log.warning("lagging by %.1fs; lower DEVICES or RATE_HZ", -pause)
             next_tick = time.monotonic()
 
     log.info("flushing")

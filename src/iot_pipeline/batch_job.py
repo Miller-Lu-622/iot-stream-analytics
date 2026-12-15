@@ -7,8 +7,14 @@ report per site and minute:
 
 * readings, devices, metric averages, labelled faulty readings;
 * completeness: distinct readings received / readings expected from the
-  devices known on that site (``EXPECTED_HZ`` per device);
+  devices known on that site (``EXPECTED_HZ`` per device), where a site's
+  devices are the most seen in any minute of the 10 minutes up to that one:
+  only the past counts, so devices added later don't make earlier minutes
+  look incomplete, and removed devices stop counting after 10 minutes;
 * late readings (more than 2 s from event to Kafka) and duplicates.
+
+A site whose completeness drops below ``MIN_COMPLETENESS`` raises a
+``low_completeness`` ops alert (and a ``resolved`` one when it recovers).
 
 Reports go to HDFS (``REPORT_PATH``, one partition per minute, overwritten on
 re-run, so runs are idempotent) and to InfluxDB (``batch_site_minute``), where
@@ -24,10 +30,11 @@ import os
 import time
 from datetime import datetime, timezone
 
-from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
 from iot_pipeline import METRICS
+from iot_pipeline.checks import CompletenessCheck
 from iot_pipeline.config import StreamConfig
 from iot_pipeline.influx import InfluxSink
 from iot_pipeline.lineproto import to_line
@@ -42,6 +49,7 @@ LAG_MS = int(float(os.environ.get("BATCH_LAG_SECONDS", "120")) * 1000)
 EVERY_S = float(os.environ.get("BATCH_EVERY_SECONDS", "60"))
 EXPECTED_HZ = float(os.environ.get("EXPECTED_HZ", os.environ.get("RATE_HZ", "5")))
 MAX_MINUTES = int(os.environ.get("BATCH_MAX_MINUTES", "60"))
+KNOWN_WINDOW_MS = 10 * MINUTE_MS  # how far back a site's device count looks
 
 
 class Hdfs:
@@ -104,11 +112,11 @@ def read_hours(spark: SparkSession, first_ms: int, last_ms: int) -> DataFrame:
 
 
 def site_minute_report(hours: DataFrame, first_ms: int, end_ms: int) -> DataFrame:
-    """One row per site and minute in [first_ms, end_ms)."""
-    window = hours.where((F.col("ts") >= first_ms) & (F.col("ts") < end_ms)).withColumn(
+    """One row per site and minute in [first_ms, end_ms). ``hours`` must also
+    cover the ``KNOWN_WINDOW_MS`` before ``first_ms``."""
+    window = hours.where((F.col("ts") >= first_ms - KNOWN_WINDOW_MS) & (F.col("ts") < end_ms)).withColumn(
         "minute_ms", (F.col("ts") / MINUTE_MS).cast("long") * MINUTE_MS
     )
-    known = hours.groupBy("site").agg(F.countDistinct("device_id").alias("known_devices"))
     aggs = [
         F.count(F.lit(1)).alias("readings"),
         F.countDistinct("device_id", "seq").alias("distinct_readings"),
@@ -116,19 +124,20 @@ def site_minute_report(hours: DataFrame, first_ms: int, end_ms: int) -> DataFram
         F.sum(F.when(F.col("fault") != "", 1).otherwise(0)).alias("faulty_readings"),
         F.sum(F.when(F.expr("unix_millis(kafka_ts)") - F.col("ts") > 2000, 1).otherwise(0)).alias("late_readings"),
     ] + [F.avg(m).alias(f"{m}_avg") for m in METRICS]
-    report = (
+    recent = Window.partitionBy("site").orderBy("minute_ms").rangeBetween(-(KNOWN_WINDOW_MS - MINUTE_MS), 0)
+    return (
         window.groupBy("site", "minute_ms")
         .agg(*aggs)
-        .join(known, "site", "left")
+        .withColumn("known_devices", F.max("devices").over(recent))
+        .where(F.col("minute_ms") >= first_ms)
         .withColumn("expected_readings", F.col("known_devices") * F.lit(EXPECTED_HZ * 60))
         .withColumn("completeness", F.col("distinct_readings") / F.col("expected_readings"))
         .withColumn("duplicates", F.col("readings") - F.col("distinct_readings"))
         .withColumn("minute", F.date_format(F.expr("timestamp_millis(minute_ms)"), "yyyy-MM-dd'T'HH-mm"))
     )
-    return report
 
 
-def run_once(spark: SparkSession, hdfs: Hdfs, sink: InfluxSink) -> int:
+def run_once(spark: SparkSession, hdfs: Hdfs, sink: InfluxSink, check: CompletenessCheck) -> int:
     if not hdfs.exists(RAW_PATH):
         log.info("no raw data yet at %s", RAW_PATH)
         return 0
@@ -145,7 +154,7 @@ def run_once(spark: SparkSession, hdfs: Hdfs, sink: InfluxSink) -> int:
 
     started = time.time()
     first, end = minutes[0], minutes[-1] + MINUTE_MS
-    hours = read_hours(spark, first, end - 1).persist()
+    hours = read_hours(spark, first - KNOWN_WINDOW_MS, end - 1).persist()
     try:
         report = site_minute_report(hours, first, end).persist()
         rows = report.collect()
@@ -165,6 +174,13 @@ def run_once(spark: SparkSession, hdfs: Hdfs, sink: InfluxSink) -> int:
             fields = {k: (float(v) if isinstance(v, float) else int(v) if v is not None else None)
                       for k, v in fields.items()}
             lines.append(to_line("batch_site_minute", {"site": r["site"]}, fields, r["minute_ms"]))
+        # The very first minute is usually partial (the stream started mid-minute): don't judge it.
+        judged = [(r["site"], r["minute_ms"], float(r["completeness"])) for r in rows
+                  if r["completeness"] is not None and not (earliest and r["minute_ms"] <= earliest)]
+        for a in check.minutes(judged):
+            (log.warning if a.state == "firing" else log.info)("%s %s: %s", a.check, a.state, a.message)
+            lines.append(to_line("ops_alerts", {"check": a.check, "subject": a.subject, "state": a.state},
+                                 {"value": a.value, "threshold": a.threshold, "message": a.message}, a.ts_ms))
         took_ms = int((time.time() - started) * 1000)
         lines.append(
             to_line(
@@ -203,11 +219,12 @@ def main() -> None:
     spark.sparkContext.setLogLevel("WARN")
     hdfs = Hdfs(spark)
     sink = InfluxSink(cfg.influx_url, cfg.influx_token, cfg.influx_org, cfg.influx_bucket)
+    check = CompletenessCheck(cfg.check_rules())
     log.info("checking %s every %.0fs (lag %ds)", RAW_PATH, EVERY_S, LAG_MS // 1000)
     while True:
         tick = time.time()
         try:
-            run_once(spark, hdfs, sink)
+            run_once(spark, hdfs, sink, check)
         except Exception:
             log.exception("batch run failed; will retry next minute")
         time.sleep(max(1.0, EVERY_S - (time.time() - tick)))

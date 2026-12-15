@@ -64,3 +64,18 @@ def test_precision_window_and_extra_dropouts():
     )
     result = evaluate(faults, alerts, precision_window=(0, 300_000), dropout_faults=later_dropout)
     assert result["alerts"] == 2 and result["true_alerts"] == 2
+
+
+def test_outage_episodes_and_site_scoring():
+    from iot_pipeline.evaluation import evaluate_sites
+
+    faults = frame([("a1", "outage", 10, 200_000), ("a2", "outage", 11, 200_000)], FAULT_COLS)
+    alerts = frame([("a1", "offline", "", -1, 120_000)], ALERT_COLS)
+    per = evaluate(faults, alerts)["per_kind"].set_index("kind")
+    assert per.loc["outage", "episodes"] == 2 and per.loc["outage", "caught"] == 1
+    assert evaluate(faults, alerts)["precision"] == 1.0
+
+    outages = pd.DataFrame({"site": ["s1", "s1", "s2"], "first_ms": [200_000, 200_000, 500_000]})
+    site_alerts = pd.DataFrame({"site": ["s1", "s3"], "event_ms": [150_000, 150_000]})
+    r = evaluate_sites(outages, site_alerts)
+    assert (r["outages"], r["caught"], r["alerts"], r["true_alerts"]) == (2, 1, 2, 1)

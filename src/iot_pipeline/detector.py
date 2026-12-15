@@ -47,6 +47,7 @@ class DetectorParams:
     shift_after: int = 10
     stuck_after: int = 25
     relearn_after: int = 600
+    resync_gap_ms: int = 30_000  # a silence longer than this re-levels the baselines
     min_std: dict = field(default_factory=lambda: dict(DEFAULT_MIN_STD))
 
 
@@ -61,6 +62,7 @@ class MetricStats:
     flagged_run: int = 0
     drifting: bool = False
     drift_run: int = 0
+    resync: bool = False  # take the next value as the level (after a gap in the data)
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,15 @@ class DeviceDetector:
         self.device_type = ""
         self.offline = False
 
+    def after_gap(self) -> None:
+        """The device was silent for a while: the signal has moved on (daily
+        cycle, a site that was down), so the next value becomes the level
+        instead of being compared with where the signal was before the gap.
+        The noise estimate is kept, so there is no new warm-up."""
+        for s in self.stats.values():
+            if s.n >= self.params.warmup:
+                s.resync = True
+
     @staticmethod
     def _reset(s: MetricStats) -> None:
         s.fast = s.slow = s.var = 0.0
@@ -96,6 +107,10 @@ class DeviceDetector:
         p = self.params
         s = self.stats.setdefault(metric, MetricStats())
         found: list[Detection] = []
+        if s.resync:
+            s.fast = s.slow = value
+            s.last, s.repeats, s.flagged_run, s.drift_run, s.drifting, s.resync = value, 0, 0, 0, False, False
+            return found
 
         repeated = s.last is not None and value == s.last
         s.repeats = s.repeats + 1 if repeated else 0

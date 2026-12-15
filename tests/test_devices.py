@@ -55,3 +55,25 @@ def test_stuck_repeats_value():
     episode = [r for r in stuck if r["fault_id"] == fault_id]
     metric = next(m for m in METRICS if len({r[m] for r in episode}) == 1)
     assert len(episode) >= 40 and metric
+
+
+def test_site_outage_silences_one_site_and_labels_each_device():
+    from iot_pipeline.devices import SiteOutages
+
+    fleet = build_fleet(16, 4, seed=1, faults=FaultConfig(rate=0.0))
+    outages = SiteOutages(fleet, every_minutes=1e-9, seconds=(60, 60))  # starts on the first tick
+    site = outages.tick(0, 200)
+    assert site is not None
+    assert outages.tick(200, 200) != site  # a site that is down is not picked again
+    down = [d for d in fleet if d.site == site]
+    assert all(d.reading(30_000) is None for d in down)
+    back = [d.reading(60_000) for d in down]
+    assert {r["fault"] for r in back} == {"outage"}
+    assert len({r["fault_id"] for r in back}) == len(down)  # one episode per device
+    assert len({r["ts"] for r in back}) == 1  # all came back together
+
+
+def test_clock_offset_shifts_timestamps_only():
+    device = build_fleet(1, 1, faults=FaultConfig(rate=0.0))[0]
+    device.clock_offset_ms = -40_000
+    assert device.reading(100_000)["ts"] == 60_000

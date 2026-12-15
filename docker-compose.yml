@@ -60,7 +60,9 @@ services:
     volumes:
       - hdfs-name:/data
     healthcheck:
-      test: ["CMD-SHELL", "hdfs dfsadmin -safemode get | grep -q OFF"]
+      # "answering", not "out of safe mode": after a restart the NameNode stays in safe mode
+      # until the DataNode reports its blocks, so waiting for OFF here would deadlock.
+      test: ["CMD-SHELL", "hdfs dfsadmin -safemode get"]
       interval: 10s
       timeout: 30s
       start_period: 30s
@@ -91,6 +93,7 @@ services:
       - |
         set -e
         until hdfs dfsadmin -report 2>/dev/null | grep -q "Live datanodes (1)"; do sleep 2; done
+        hdfs dfsadmin -safemode wait
         hdfs dfs -mkdir -p /iot/raw /iot/reports /iot/state /iot/checkpoints
         hdfs dfs -chmod -R 777 /iot
         hdfs dfs -ls /iot
@@ -192,6 +195,9 @@ services:
       SITES: ${SITES:-8}
       FAULT_RATE: ${FAULT_RATE:-0.0005}
       SEED: ${SEED:-7}
+      SITE_OUTAGE_EVERY_MINUTES: ${SITE_OUTAGE_EVERY_MINUTES:-10}
+      CLOCK_OFFSET_DEVICES: ${CLOCK_OFFSET_DEVICES:-0}
+      CLOCK_OFFSET_SECONDS: ${CLOCK_OFFSET_SECONDS:--40}
     restart: unless-stopped
 
 volumes:

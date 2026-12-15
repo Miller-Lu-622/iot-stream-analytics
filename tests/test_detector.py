@@ -101,3 +101,13 @@ def test_nan_and_none_are_ignored():
     assert det.observe("temperature", None) == []
     assert det.observe("temperature", float("nan")) == []
     assert "temperature" not in det.stats or det.stats["temperature"].n == 0
+
+
+def test_after_a_gap_the_new_level_is_taken_without_alerts():
+    det = DeviceDetector()
+    feed(det, "temperature", noise(300, mean=21.0, std=0.15))
+    det.after_gap()
+    # the daily cycle moved the level by ~6 noise std while the device was silent
+    assert feed(det, "temperature", noise(300, mean=21.9, std=0.15, seed=9)) == []
+    # and it still catches a spike afterwards
+    assert [f.kind for f in feed(det, "temperature", [24.0])] == ["zscore"]

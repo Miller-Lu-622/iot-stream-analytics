@@ -1,4 +1,4 @@
-.PHONY: up down logs test report clean hdfs-ls sql
+.PHONY: up down logs test test-spark report clean hdfs-ls sql
 
 up:            ## build and start everything
 	docker compose up -d --build
@@ -14,6 +14,10 @@ logs:
 
 test:
 	pytest -q
+
+test-spark:    ## the tests that need Spark, inside the Spark image
+	docker compose run --rm --no-deps -u root -v "$$PWD/tests:/work/tests" -w /work --entrypoint bash batch -c \
+	  'pip install -q --target /tmp/pt pytest >/dev/null && PYTHONPATH=/opt/app:/tmp/pt:/opt/spark/python:$$(ls /opt/spark/python/lib/py4j-*.zip) python3 -m pytest -q -p no:cacheprovider tests'
 
 report:        ## summarise the last 5 minutes from InfluxDB
 	docker compose exec spark python3 -m iot_pipeline.report --minutes 5

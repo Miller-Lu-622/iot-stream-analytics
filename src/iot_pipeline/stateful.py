@@ -41,6 +41,8 @@ def run_detector(det: DeviceDetector, device_id: str, readings: pd.DataFrame) ->
         det.site, det.device_type, det.offline = rec.site, rec.device_type, False
         if det.last_seen_ms is not None and int(rec.ts) <= det.last_seen_ms:
             continue  # arrived out of order: the detector works on the sequence; aggregates still count it
+        if det.last_seen_ms is not None and int(rec.ts) - det.last_seen_ms > det.params.resync_gap_ms:
+            det.after_gap()
         det.last_seen_ms = int(rec.ts)
         for found in det.observe_reading({m: getattr(rec, m) for m in METRICS}):
             rows.append(
