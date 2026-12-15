@@ -217,6 +217,7 @@ services:
       Z_THRESHOLD: ${Z_THRESHOLD:-5.0}
       CHECKPOINT_DIR: hdfs://namenode:8020/iot/checkpoints
       LAKE: "1"
+      DETECTOR_PARAMS: ${DETECTOR_PARAMS:-learned}  # or "fixed": the defaults, for comparison
       LANDING_PATH: hdfs://namenode:8020/iot/landing
       LANDED_PATH: hdfs://namenode:8020/iot/landed
       HADOOP_USER_NAME: spark

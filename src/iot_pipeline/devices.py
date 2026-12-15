@@ -19,6 +19,17 @@ Fleet-level problems:
   (``SiteOutages``).
 * clock offset: a device's clock can run behind or ahead (``clock_offset_ms``),
   so its timestamps are off while its readings are otherwise normal.
+
+Sensor quirks (``QUIRKS``), part of normal behaviour and never labelled:
+
+* freezer temperature sensors report in 0.25 degree steps, so a steady
+  reading repeats itself for a while, which a fixed ``stuck`` rule mistakes
+  for a frozen sensor;
+* pump vibration has mechanical knocks: now and then one reading 4.5-6.5
+  noise standard deviations out, which a fixed spike threshold reports.
+
+They differ by device type and metric, which is what the detector parameters
+learnt from history (``tuning.py``) are for.
 """
 from __future__ import annotations
 
@@ -51,6 +62,20 @@ PROFILES: dict[str, dict[str, tuple[float, float, float]]] = {
         "power": (1.8, 0.3, 0.05),
     },
 }
+
+
+@dataclass(frozen=True)
+class SensorQuirks:
+    resolution: float = 0.0  # readings come in steps of this size (0: full precision)
+    knock_rate: float = 0.0  # chance per reading of a mechanical knock
+    knock_sigma: tuple[float, float] = (4.5, 6.5)  # knock size, in noise std
+
+
+QUIRKS: dict[tuple[str, str], SensorQuirks] = {
+    ("freezer", "temperature"): SensorQuirks(resolution=0.25),
+    ("pump", "vibration"): SensorQuirks(knock_rate=0.0003),
+}
+NO_QUIRKS = SensorQuirks()
 
 
 @dataclass(frozen=True)
@@ -87,6 +112,7 @@ class Device:
         faults: FaultConfig = FaultConfig(),
         next_fault_id: Callable[[], int] | None = None,
         cycle_seconds: float = 3600.0,
+        quirks: bool = True,
     ):
         if device_type not in PROFILES:
             raise ValueError(f"unknown device type {device_type!r}")
@@ -102,6 +128,7 @@ class Device:
         self.seq = 0
         self.active: _ActiveFault | None = None
         self.clock_offset_ms = 0  # added to the timestamps this device reports
+        self.quirks = {m: (QUIRKS.get((device_type, m), NO_QUIRKS) if quirks else NO_QUIRKS) for m in METRICS}
 
     def start_outage(self, until_ms: int, fault_id: int) -> None:
         """Go silent until ``until_ms`` because the whole site is down."""
@@ -110,7 +137,11 @@ class Device:
     def _normal(self, metric: str, now_ms: int) -> float:
         base, amplitude, noise = self.profile[metric]
         cycle = amplitude * math.sin(2 * math.pi * now_ms / self.cycle_ms + self.phase)
-        return base + cycle + self.rng.gauss(0.0, noise)
+        value = base + cycle + self.rng.gauss(0.0, noise)
+        q = self.quirks[metric]
+        if q.knock_rate and self.rng.random() < q.knock_rate:
+            value += self.rng.choice((-1.0, 1.0)) * self.rng.uniform(*q.knock_sigma) * noise
+        return value
 
     def _start_fault(self, now_ms: int) -> None:
         kind = self.rng.choices(FAULT_KINDS, weights=self.faults.weights)[0]
@@ -172,7 +203,9 @@ class Device:
             "fault": label[0],
             "fault_id": label[1],
         }
-        reading.update({m: round(v, 4) for m, v in values.items()})
+        for m, v in values.items():
+            step = self.quirks[m].resolution
+            reading[m] = round(round(v / step) * step if step else v, 4)
         return reading
 
 
@@ -181,6 +214,7 @@ def build_fleet(
     sites: int,
     seed: int = 7,
     faults: FaultConfig = FaultConfig(),
+    quirks: bool = True,
 ) -> list[Device]:
     """A reproducible fleet spread over ``sites`` sites and all device types."""
     rng = random.Random(seed)
@@ -196,6 +230,7 @@ def build_fleet(
                 rng=random.Random(rng.random()),
                 faults=faults,
                 next_fault_id=counter.__next__,
+                quirks=quirks,
             )
         )
     return fleet

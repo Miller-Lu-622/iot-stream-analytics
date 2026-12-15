@@ -123,6 +123,13 @@ def build_report(cfg: StreamConfig, minutes: float, label: str) -> str:
     precision = f"{result['precision']:.1%}" if result["precision"] is not None else "-"
     out += ["", f"Alerts: {result['alerts']}, true: {result['true_alerts']}, "
                 f"false: {result['false_alerts']}, precision: {precision}", ""]
+    if not anomalies.empty and {"device_type", "metric"} <= set(anomalies.columns):
+        in_window = anomalies[(anomalies["event_ms"] >= start_ms) & (anomalies["event_ms"] < stop_ms)]
+        unlabelled = in_window[(in_window["kind"] != "offline") & (in_window["fault"] == "")]
+        if len(unlabelled):
+            top = unlabelled.groupby(["device_type", "metric", "kind"]).size().sort_values(ascending=False).head(6)
+            out += ["Unlabelled alerts by device type, metric and kind: "
+                    + ", ".join(f"{t}/{m}/{k} {n}" for (t, m, k), n in top.items()), ""]
 
     firing = ops[ops["state"] == "firing"] if not ops.empty else ops
     if not faults.empty and "site" in faults:

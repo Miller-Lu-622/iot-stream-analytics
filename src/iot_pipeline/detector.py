@@ -49,6 +49,15 @@ class DetectorParams:
     relearn_after: int = 600
     resync_gap_ms: int = 30_000  # a silence longer than this re-levels the baselines
     min_std: dict = field(default_factory=lambda: dict(DEFAULT_MIN_STD))
+    # Per-metric overrides, e.g. learnt for a device type from history (tuning.py).
+    metric_threshold: dict = field(default_factory=dict)
+    metric_stuck_after: dict = field(default_factory=dict)
+
+    def threshold_for(self, metric: str) -> float:
+        return self.metric_threshold.get(metric, self.threshold)
+
+    def stuck_after_for(self, metric: str) -> int:
+        return self.metric_stuck_after.get(metric, self.stuck_after)
 
 
 @dataclass
@@ -86,6 +95,7 @@ class DeviceDetector:
         self.device_type = ""
         self.source = "kafka"  # or "file": readings delivered by a site gateway's files
         self.offline = False
+        self.last_z: float | None = None  # z of the last value observed, if it got one (not saved in state)
 
     def after_gap(self) -> None:
         """The device was silent for a while: the signal has moved on (daily
@@ -105,6 +115,7 @@ class DeviceDetector:
     def observe(self, metric: str, value: float | None) -> list[Detection]:
         if value is None or (isinstance(value, float) and math.isnan(value)):
             return []
+        self.last_z = None
         p = self.params
         s = self.stats.setdefault(metric, MetricStats())
         found: list[Detection] = []
@@ -116,7 +127,7 @@ class DeviceDetector:
         repeated = s.last is not None and value == s.last
         s.repeats = s.repeats + 1 if repeated else 0
         s.last = value
-        if s.repeats == p.stuck_after:
+        if s.repeats == p.stuck_after_for(metric):
             found.append(Detection(metric, value, "stuck", float(s.repeats)))
         if repeated:
             return found  # a frozen value says nothing about the real signal
@@ -134,11 +145,13 @@ class DeviceDetector:
 
         # Spikes: one reading far from where the signal just was.
         z = residual / std
-        if abs(z) >= p.threshold and abs(value - s.slow) / std < p.drift_threshold:
+        self.last_z = z
+        threshold = p.threshold_for(metric)
+        if abs(z) >= threshold and abs(value - s.slow) / std < p.drift_threshold:
             # A jump back to the long-run level (a drift being reset) is a recovery, not a spike.
             s.fast, s.drifting, s.drift_run, s.flagged_run = value, False, 0, 0
             return found
-        if abs(z) >= p.threshold:
+        if abs(z) >= threshold:
             s.flagged_run += 1
             if s.flagged_run == 1:
                 found.append(Detection(metric, value, "zscore", z))

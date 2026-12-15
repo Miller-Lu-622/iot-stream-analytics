@@ -44,7 +44,7 @@ from iot_pipeline.config import StreamConfig
 from iot_pipeline.influx import InfluxSink
 from iot_pipeline.lineproto import to_line
 from iot_pipeline.spark_metrics import MetricsPoller
-from iot_pipeline.stateful import ANOMALY_SCHEMA, INPUT_COLUMNS, STATE_SCHEMA, make_detect_fn
+from iot_pipeline.stateful import ANOMALY_SCHEMA, INPUT_COLUMNS, PARAM_INPUT_COLUMNS, STATE_SCHEMA, make_detect_fn
 
 log = logging.getLogger("stream_job")
 
@@ -238,8 +238,17 @@ def main() -> None:
         sink.write(lines)
 
     # ---- 2. stateful anomaly detection -----------------------------------------
+    detector_input = readings.select(*INPUT_COLUMNS)
+    if cfg.lake and cfg.detector_params_mode == "learned":
+        # Stream-static join: the static side is read again for every micro-batch, so a new
+        # snapshot of the parameter table is picked up without restarting the query.
+        lake.create_tables(spark, (lake.DETECTOR_PARAMS,))
+        learned = F.broadcast(spark.sql(lake.params_by_type_sql()))
+        detector_input = detector_input.join(learned, "device_type", "left").select(
+            *INPUT_COLUMNS, *PARAM_INPUT_COLUMNS)
+        log.info("detector parameters: learned, from %s", lake.DETECTOR_PARAMS)
     anomalies = (
-        readings.select(*INPUT_COLUMNS)
+        detector_input
         .groupBy("device_id")
         .applyInPandasWithState(
             make_detect_fn(cfg.detector_params(), cfg.offline_after_ms, cfg.file_offline_after_ms),

@@ -9,7 +9,9 @@ and the pipeline's own health. Every raw reading is also appended to an
 **Apache Iceberg** table on **HDFS**, where a **Spark batch job** checks each
 minute of data independently of the stream, keeps per-minute and per-hour
 rollups up to date with `MERGE INTO`, and maintains the table (compaction,
-snapshot expiry, retention). Both Spark jobs run on a small **Spark standalone cluster** (a
+snapshot expiry, retention) and **learns the detector's parameters per device
+type** from that history, which the stream picks up through a stream-static
+join. Both Spark jobs run on a small **Spark standalone cluster** (a
 master and two workers), so executors, shuffles and lost workers are real. One
 `docker compose up` starts all of it.
 
@@ -53,6 +55,7 @@ flowchart LR
 | Self-monitoring | A `StreamingQueryListener` writes Spark's progress (rows/s, batch duration, state size) for every query; a third query records throughput and event-to-Spark latency per micro-batch. |
 | Lake | A fourth streaming query appends every reading (with its Kafka partition and offset) to the Iceberg table `lake.iot.readings` on HDFS every 30 s, with hidden partitioning by hour of event time. Each append is one snapshot, so the table can be read as of any recent moment (`FOR TIMESTAMP AS OF`). Spark checkpoints live on HDFS too. |
 | Batch layer | A separate Spark job wakes every minute, finds the minutes that are complete (event time at least 2 minutes old), reads them with an event-time filter (Iceberg prunes the hour partitions) and computes a per-site report for each minute: readings, devices, completeness against the expected rate, late readings and duplicates. Reports are upserted into `lake.iot.site_minute` and rolled up into `lake.iot.site_hour` with `MERGE INTO`, so re-running a minute changes nothing. |
+| Learned parameters | Every 15 minutes the batch job runs the last 15 minutes of readings through the detector, per device type and metric, and works out the spike threshold, the stuck limit and the noise floor (no fault labels used). They are overwritten into `lake.iot.detector_params`; the stream joins that table onto every reading, re-read on every micro-batch, so new parameters apply without a restart. See [Learned parameters](#learned-parameters). |
 | Lake upkeep | Every 10 minutes the batch job compacts the small files of closed hours (`rewrite_data_files`), deletes readings older than 6 hours, and expires snapshots older than 30 minutes, keeping the last 5. |
 | Pipeline checks | The pipeline watches itself: a query whose batches take longer than its trigger, device clocks that are off, a high share of late readings, sites sending too little data (batch layer), and whole sites going offline. Many `offline` alerts from one site are rolled up into one `site_outage` alert. See [Pipeline checks](#pipeline-checks). |
 | Spark cluster | A standalone master and two workers (3 cores each). The stream job gets two 2-core executors, one per worker. The per-minute batch job runs in its own driver (`local[1]`): it is busy about 4-12 s a minute, which does not pay for an executor JVM in an 8 GB stack (`BATCH_MASTER=spark://spark-master:7077` sends it to the cluster). State and checkpoints are on HDFS, so any executor can pick up any partition. A driver thread reads Spark's REST API every 30 s for executor memory, GC share and failed tasks, and the master's status for live workers. A query that fails is restarted from its checkpoint by the driver; the others keep running. |
@@ -78,7 +81,35 @@ lasts 2 minutes is accepted as the new normal. Readings that arrive out of order
 are left out of detection (the windowed aggregates still count them). The detector is plain Python (`src/iot_pipeline/detector.py`),
 so it is unit tested and can be replayed without Kafka or Spark.
 
-### Pipeline checks
+### Learned parameters
+
+One threshold does not fit every sensor. The simulator gives two device types
+quirks that real sensors have, both normal and never labelled as faults:
+
+- freezer thermometers report in 0.25 degree steps, so a steady temperature
+  repeats itself, sometimes more than 25 times: `stuck` false alarms;
+- pumps have mechanical knocks, one vibration reading 4.5-6.5 noise standard
+  deviations out now and then: `zscore` false alarms.
+
+`tuning.py` learns, per device type and metric, from recent history:
+
+| Parameter | Learned as | Default |
+|---|---|---|
+| spike threshold | the detector's own z scores over the history; scores of 8 and up are taken as anomalies and left out; 1.25 x the 99.99th percentile of the rest, within [5, 9] | 5 |
+| stuck after | 2 x the 99.9th percentile of runs of equal readings, at least 25 | 25 |
+| noise floor | half the noise scale (MAD of one-step changes) or half the sensor's resolution (smallest step between readings), whichever is larger | per metric |
+
+No fault labels are used, because production has none. Faults are rare enough
+that the percentiles sit below them. Each device's statistics are computed
+with `applyInPandas`, and keep only their largest values, so the per-type
+percentiles are exact over all devices without collecting the readings. The
+same pandas code runs in the offline replay.
+
+Learned on the live system: Gaussian metrics stay at 5.1-5.3, pump vibration
+goes to 7.6, the freezer thermometer gets `stuck` after 44 equal readings
+instead of 25 and a noise floor of half a step.
+
+
 
 Device alerts say a sensor looks wrong. These say the pipeline, or a whole
 site, looks wrong, which needs a different person and a different fix. They are
@@ -211,6 +242,24 @@ closed rewrote those 63 files into 1 in 18 s, while the stream kept
 appending. Upkeep runs inside the hour (nothing to compact yet) take 2-9 s.
 The VM keeps about 800 MB free.
 
+**Learned vs fixed parameters** (same system and load, the sensor quirks
+on, two 20-minute windows; the stream restarted between them with
+`DETECTOR_PARAMS=fixed`, then `learned`):
+
+| | Fixed | Learned |
+|---|---|---|
+| False alerts | 126 | 24 |
+| Precision | 82.1% | 95.7% |
+| Recall: spike / drift / stuck / dropout | 98.3 / 94.7 / 100 / 100% | 97.5 / 96.1 / 100 / 100% |
+| Largest false-alarm sources | freezer temperature `stuck` 65, pump vibration `zscore` 51 | pump vibration `zscore` 14 |
+
+Learning takes 16-19 s per run in the batch job's single core. The offline
+replay (120 devices, 30 minutes) shows the same: precision 81.7% to 96.6%,
+with spike recall 96.3% to 94.9%. Spikes of 8-15 noise standard deviations on
+the 0.25-degree freezer thermometer are only 3-6 steps of its own
+variability, and a slightly higher threshold there misses some of them: a
+coarse sensor hides small faults whatever the threshold.
+
 **Losing a worker.** With the stream running, one of the two workers was
 killed for 2.5 minutes. Its executors were gone at once; `worker_down` fired
 22 s later. The stream kept going on the other worker's executor (2 cores
@@ -264,7 +313,13 @@ went wrong in three ways:
    Spark job; the tables' metadata is small, so the job now expires snapshots
    with Iceberg's table API in the driver instead. Adding the lake also took
    the 7 GB VM past its limit (one executor killed), so the VM went to 8 GB.
-9. **A silence you can't time.** Gateway devices deliver a file a minute, so
+9. **A learned threshold first missed spikes.** The first version took the
+   residual against a moving mean of the last ten readings. After a drift
+   snaps back, that mean still holds drifted values for ten readings, so one
+   event gave a run of 7-12 sigma residuals, enough to push Gaussian
+   metrics' thresholds to 7-9 and lose spikes. Scoring the history with the
+   detector itself, which is what the threshold is compared against, fixed it.
+10. **A silence you can't time.** Gateway devices deliver a file a minute, so
    "no data for 30 s" is normal for them, and with a 3-minute limit their
    45-90 s dropouts went unnoticed (72% dropout recall). Their silences are
    now read from the data itself: when the next file shows a gap of over 30 s
@@ -287,6 +342,7 @@ src/iot_pipeline/
   schedule.py     which minutes the batch job should process
   batch_job.py    per-minute batch job over the lake: reports, rollups, upkeep
   lake.py         Iceberg tables on HDFS: DDL, MERGE rollups, compaction, expiry
+  tuning.py       detector parameters per device type, learned from history
   checks.py       checks on the pipeline itself, site roll-up
   spark_metrics.py executor and worker metrics from Spark's REST API
   gateway.py      site gateways: a file a minute to HDFS through WebHDFS
@@ -341,6 +397,12 @@ images.
   (site, minute), so re-running a minute is safe. A small state file on HDFS records
   the last minute done, so a restart carries on where it stopped and catches up
   at most an hour at a time.
+- **Parameters through a stream-static join**, not baked into the stream
+  job: the detector function stays the same, the parameters arrive as columns
+  on each reading, and Spark re-reads the static side for every micro-batch,
+  so a new snapshot of the parameter table applies within one trigger and the
+  stream never restarts. The detector's state does not store parameters, so
+  a change applies to devices mid-stream.
 - **Why Iceberg rather than Parquet directories.** With plain Parquet the
   batch job had to know the directory layout (`date=/hour=`), and re-running a
   minute meant overwriting a whole partition. An Iceberg table hides the

@@ -7,12 +7,18 @@ processing-time timeout fires when a device sends nothing for
 come in files (``source == "file"``) arrive in bursts a minute or more apart, so
 they get their own, longer, ``file_offline_after_ms``.
 
+Detector parameters can differ by device type (``tuning.py``): either given as
+a dict (offline replay), or carried on every reading as the columns
+``PARAM_INPUT_COLUMNS``, which the streaming job joins on from the parameter
+table. Readings without them use the defaults.
+
 Nothing here imports Spark, so the logic is tested with a fake state object.
 """
 from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterable, Iterator
+from dataclasses import replace
 
 import pandas as pd
 
@@ -29,6 +35,31 @@ ANOMALY_SCHEMA = (
 )
 STATE_SCHEMA = "detector string"
 INPUT_COLUMNS = ["device_id", "site", "device_type", "ts", *METRICS, "fault", "fault_id", "source"]
+PARAM_INPUT_COLUMNS = [f"{k}_{m}" for k in ("threshold", "stuck_after", "min_std") for m in METRICS]
+
+
+def _missing(v) -> bool:
+    return v is None or (isinstance(v, float) and math.isnan(v))
+
+
+def params_from_columns(base: DetectorParams, row: dict, cache: dict) -> DetectorParams:
+    """``base`` with the per-metric values found in a reading's parameter columns."""
+    values = tuple(row.get(c) for c in PARAM_INPUT_COLUMNS)
+    if all(_missing(v) for v in values):
+        return base
+    if values not in cache:
+        got = dict(zip(PARAM_INPUT_COLUMNS, values, strict=True))
+        pick = {k: {m: got[f"{k}_{m}"] for m in METRICS if not _missing(got[f"{k}_{m}"])}
+                for k in ("threshold", "stuck_after", "min_std")}
+        min_std = dict(base.min_std)
+        min_std.update({m: float(v) for m, v in pick["min_std"].items()})
+        cache[values] = replace(
+            base,
+            min_std=min_std,
+            metric_threshold={m: float(v) for m, v in pick["threshold"].items()},
+            metric_stuck_after={m: int(v) for m, v in pick["stuck_after"].items()},
+        )
+    return cache[values]
 
 
 def _frame(rows: list[dict]) -> pd.DataFrame:
@@ -88,8 +119,20 @@ def run_detector(
 
 
 def make_detect_fn(
-    params: DetectorParams, offline_after_ms: int, file_offline_after_ms: int | None = None
+    params: DetectorParams,
+    offline_after_ms: int,
+    file_offline_after_ms: int | None = None,
+    by_type: dict[str, DetectorParams] | None = None,
 ) -> Callable:
+    cache: dict = {}
+
+    def params_for(readings: pd.DataFrame) -> DetectorParams:
+        if by_type is not None:
+            return by_type.get(str(readings["device_type"].iloc[-1]), params)
+        if PARAM_INPUT_COLUMNS[0] in readings.columns:
+            return params_from_columns(params, readings.iloc[-1].to_dict(), cache)
+        return params
+
     def quiet_limit(det: DeviceDetector) -> int:
         if det.source == "file" and file_offline_after_ms:
             return file_offline_after_ms
@@ -108,10 +151,11 @@ def make_detect_fn(
             yield _frame(rows)
             return
 
-        det = DeviceDetector.from_json(state.get[0], params) if state.exists else DeviceDetector(params)
         frames = [b for b in batches if len(b)]
-        rows = (run_detector(det, device_id, pd.concat(frames, ignore_index=True), gap_alert_ms=offline_after_ms)
-                if frames else [])
+        readings = pd.concat(frames, ignore_index=True) if frames else None
+        use = params_for(readings) if readings is not None else params
+        det = DeviceDetector.from_json(state.get[0], use) if state.exists else DeviceDetector(use)
+        rows = run_detector(det, device_id, readings, gap_alert_ms=offline_after_ms) if readings is not None else []
         state.update((det.to_json(),))
         state.setTimeoutDuration(quiet_limit(det))
         yield _frame(rows)

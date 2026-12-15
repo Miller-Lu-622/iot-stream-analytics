@@ -53,9 +53,16 @@ def replay(
     late_fraction: float = 0.005,
     head_start_seconds: float = 60,
     params: DetectorParams | None = None,
+    by_type: dict[str, DetectorParams] | None = None,
+    quirks: bool = True,
+    keep_readings: bool = False,
 ) -> dict:
-    fleet = build_fleet(devices, 8, seed=seed, faults=FaultConfig(rate=fault_rate))
-    detect = make_detect_fn(params or DetectorParams(), offline_after_ms)
+    """Score the detector on a simulated run. ``by_type``: parameters per device
+    type (e.g. from ``tuning.learn``); ``keep_readings``: also return every
+    reading, to learn parameters from."""
+    fleet = build_fleet(devices, 8, seed=seed, faults=FaultConfig(rate=fault_rate), quirks=quirks)
+    detect = make_detect_fn(params or DetectorParams(), offline_after_ms, by_type=by_type)
+    kept: list[dict] = []
     states = defaultdict(_State)
     last_seen_wall: dict[str, int] = {}
     step = int(1000 / rate_hz)
@@ -84,6 +91,8 @@ def replay(
                     continue
                 if r["fault"]:
                     faults.append((r["device_id"], r["fault"], r["fault_id"], r["ts"]))
+                if keep_readings:
+                    kept.append(r)
                 if rng.random() < late_fraction:
                     delayed.append((now + rng.randint(2000, 15000), r))
                 else:
@@ -115,9 +124,15 @@ def replay(
         alert_df = pd.DataFrame(columns=["device_id", "kind", "fault", "fault_id", "event_ms"])
     result = evaluate(fault_df, alert_df[["device_id", "kind", "fault", "fault_id", "event_ms"]])
     result["readings"] = int(devices * minutes * 60 * rate_hz)
+    if keep_readings:
+        result["history"] = pd.DataFrame(kept)
     result["alert_kinds"] = alert_df["kind"].value_counts().to_dict()
     false = alert_df[(alert_df["kind"] != "offline") & (alert_df["fault"] == "")]
     result["false_by_kind"] = false["kind"].value_counts().to_dict()
+    result["false_by_type"] = (
+        false.groupby(["device_type", "metric", "kind"]).size().sort_values(ascending=False).to_dict()
+        if len(false) else {}
+    )
     return result
 
 
@@ -126,8 +141,18 @@ def main() -> None:
     parser.add_argument("--devices", type=int, default=100)
     parser.add_argument("--minutes", type=float, default=60)
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--learn-minutes", type=float, default=0,
+                        help="first simulate this long, learn parameters per device type from it, then score")
     args = parser.parse_args()
-    result = replay(args.devices, args.minutes, seed=args.seed)
+    by_type = None
+    if args.learn_minutes:
+        from iot_pipeline.tuning import learn, params_by_type
+
+        history = replay(args.devices, args.learn_minutes, seed=args.seed + 100, keep_readings=True)["history"]
+        learned = learn(history)
+        print(learned.drop(columns=["readings"]).to_string(index=False), end="\n\n")
+        by_type = params_by_type(learned)
+    result = replay(args.devices, args.minutes, seed=args.seed, by_type=by_type)
     print(result["per_kind"].to_string(index=False))
     print(f"\nreadings {result['readings']:,}  alerts {result['alerts']}  true {result['true_alerts']}  "
           f"false {result['false_alerts']}  precision {result['precision']:.1%}")

@@ -23,7 +23,10 @@ written to InfluxDB (``batch_site_minute``), where Grafana sets them next to
 the stream job's own counts. The last minute done is kept in a small state
 file on HDFS, so the job resumes where it stopped. Every
 ``LAKE_UPKEEP_MINUTES`` it also compacts, expires and trims the lake
-(``lake.maintain``).
+(``lake.maintain``), and every ``LEARN_EVERY_MINUTES`` it learns detector
+parameters per device type and metric from the last ``LEARN_HISTORY_MINUTES``
+of readings (``tuning.py``) into ``lake.iot.detector_params``, which the
+stream job picks up.
 
     spark-submit run_batch.py
 """
@@ -37,7 +40,7 @@ from datetime import datetime, timezone
 from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
-from iot_pipeline import METRICS, lake
+from iot_pipeline import METRICS, lake, tuning
 from iot_pipeline.checks import CompletenessCheck
 from iot_pipeline.config import StreamConfig
 from iot_pipeline.influx import InfluxSink
@@ -55,6 +58,8 @@ KNOWN_WINDOW_MS = 10 * MINUTE_MS  # how far back a site's device count looks
 UPKEEP_MINUTES = float(os.environ.get("LAKE_UPKEEP_MINUTES", "10"))
 RETENTION_HOURS = float(os.environ.get("LAKE_RETENTION_HOURS", "6"))
 KEEP_SNAPSHOTS_MINUTES = float(os.environ.get("LAKE_KEEP_SNAPSHOTS_MINUTES", "30"))
+LEARN_EVERY_MINUTES = float(os.environ.get("LEARN_EVERY_MINUTES", "15"))
+LEARN_HISTORY_MINUTES = int(os.environ.get("LEARN_HISTORY_MINUTES", "15"))
 
 
 class Hdfs:
@@ -205,9 +210,48 @@ def run_once(spark: SparkSession, hdfs: Hdfs, sink: InfluxSink, check: Completen
     return len(minutes)
 
 
+def learn_params(spark: SparkSession, now_ms: int) -> list[str]:
+    """Learn detector parameters from recent readings and overwrite the parameter table.
+    Returns InfluxDB lines describing what was learnt (none if there is too little history)."""
+    started = time.time()
+    first = spark.table(lake.READINGS).agg(F.min("ts").alias("t")).first().t
+    lo = now_ms - LEARN_HISTORY_MINUTES * MINUTE_MS
+    if first is None or first > lo:
+        log.info("learning detector parameters: under %d minutes of history yet", LEARN_HISTORY_MINUTES)
+        return []
+    stats = (
+        read_window(spark, lo, now_ms)
+        .select("device_id", "device_type", "ts", *METRICS)
+        .groupBy("device_id")
+        .applyInPandas(tuning.device_stats, tuning.DEVICE_STATS_SCHEMA)
+        .toPandas()
+    )
+    learned = tuning.combine(stats)
+    if learned.empty:
+        return []
+    learned["learnt_at"] = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc).replace(tzinfo=None)
+    learned["history_minutes"] = LEARN_HISTORY_MINUTES
+    spark.createDataFrame(learned).createOrReplaceTempView("learnt_params")
+    cols = ", ".join(c for c in spark.table(lake.DETECTOR_PARAMS).columns)
+    spark.sql(f"INSERT OVERWRITE {lake.DETECTOR_PARAMS} SELECT {cols} FROM learnt_params")
+    took_ms = int((time.time() - started) * 1000)
+    log.info("learnt detector parameters from %d readings in %d ms:\n%s", int(learned["readings"].sum()), took_ms,
+             learned[["device_type", "metric", "threshold", "stuck_after", "min_std"]].to_string(index=False))
+    lines = [
+        to_line("detector_params", {"device_type": r.device_type, "metric": r.metric},
+                {"threshold": float(r.threshold), "stuck_after": int(r.stuck_after), "min_std": float(r.min_std),
+                 "z_quantile": float(r.z_quantile), "run_quantile": float(r.run_quantile),
+                 "noise_scale": float(r.noise_scale), "resolution": float(r.resolution)}, now_ms)
+        for r in learned.itertuples()
+    ]
+    lines.append(to_line("learn_runs", {}, {"duration_ms": took_ms, "readings": int(learned["readings"].sum())},
+                         now_ms))
+    return lines
+
+
 def lake_lines(spark: SparkSession, now_ms: int, upkeep: lake.Upkeep | None) -> list[str]:
     lines = []
-    for table in (lake.READINGS, lake.SITE_MINUTE, lake.SITE_HOUR):
+    for table in lake.ALL_TABLES:
         st = lake.table_state(spark, table)
         lines.append(to_line("lake_tables", {"table": table.rsplit(".", 1)[1]},
                              {"data_files": st.data_files, "data_bytes": st.data_bytes, "snapshots": st.snapshots},
@@ -239,7 +283,7 @@ def main() -> None:
     check = CompletenessCheck(cfg.check_rules())
     log.info("reading %s every %.0fs (lag %ds); lake upkeep every %.0f min",
              lake.READINGS, EVERY_S, LAG_MS // 1000, UPKEEP_MINUTES)
-    last_upkeep = time.time()
+    last_upkeep = last_learn = time.time()
     while True:
         tick = time.time()
         try:
@@ -249,6 +293,9 @@ def main() -> None:
                 last_upkeep = time.time()
                 upkeep = lake.maintain(spark, int(time.time() * 1000), RETENTION_HOURS, KEEP_SNAPSHOTS_MINUTES)
                 log.info("lake upkeep: %s", upkeep)
+            if time.time() - last_learn >= LEARN_EVERY_MINUTES * 60:
+                last_learn = time.time()
+                sink.write(learn_params(spark, int(time.time() * 1000)))
             sink.write(lake_lines(spark, int(time.time() * 1000), upkeep))
         except Exception:
             log.exception("batch run failed; will retry next minute")

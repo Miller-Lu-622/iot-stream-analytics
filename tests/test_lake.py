@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 pytest.importorskip("pyspark")  # runs in the Spark image (make test-spark)
@@ -5,7 +7,9 @@ pytest.importorskip("pyspark")  # runs in the Spark image (make test-spark)
 from iot_pipeline import METRICS, lake  # noqa: E402
 
 HOUR = 3_600_000
-T0 = 1_797_300_000_000 // HOUR * HOUR  # an hour boundary
+# Hours relative to now: snapshot expiry goes by the real commit time of each snapshot.
+NOW = int(time.time() * 1000)
+T0 = NOW // HOUR * HOUR - 3 * HOUR  # an hour boundary, three hours back
 
 
 def reading_rows(start_ms, n, site="s1"):
@@ -39,7 +43,7 @@ def test_compaction_retention_and_snapshots(spark):
     before = lake.table_state(spark, lake.READINGS)
     assert before.data_files >= 7 and before.snapshots == 7
 
-    up = lake.maintain(spark, now_ms=T0 + 2 * HOUR, retention_hours=6, keep_snapshots_minutes=0)
+    up = lake.maintain(spark, now_ms=int(time.time() * 1000) + 60_000, retention_hours=6, keep_snapshots_minutes=0)
     assert up.rewritten_files >= 6 and up.added_files == 1
     assert up.files_after < up.files_before
     assert spark.table(lake.READINGS).count() == 120  # the old rows are gone, the rest kept
@@ -74,3 +78,23 @@ def test_minute_merge_is_idempotent_and_rolls_up(spark):
     hour = spark.table(lake.SITE_HOUR).collect()
     assert len(hour) == 1
     assert hour[0].minutes == 2 and hour[0].readings == 1800 and hour[0].completeness_min == 1.0
+
+
+def test_params_pivot_gives_one_row_per_device_type(spark):
+    import pandas as pd
+
+    from iot_pipeline.stateful import PARAM_INPUT_COLUMNS
+
+    lake.create_tables(spark)
+    rows = [{"device_type": t, "metric": m, "devices": 3, "readings": 100, "noise_scale": 0.1, "resolution": 0.01,
+             "z_quantile": 4.0, "run_quantile": 1.0, "threshold": 5.0 + i, "stuck_after": 25 + i, "min_std": 0.05,
+             "history_minutes": 15}
+            for t in ("pump", "freezer") for i, m in enumerate(METRICS)]
+    df = spark.createDataFrame(pd.DataFrame(rows)).selectExpr("*", "current_timestamp() AS learnt_at")
+    df.createOrReplaceTempView("learnt")
+    cols = ", ".join(spark.table(lake.DETECTOR_PARAMS).columns)
+    spark.sql(f"INSERT OVERWRITE {lake.DETECTOR_PARAMS} SELECT {cols} FROM learnt")
+    wide = {r.device_type: r for r in spark.sql(lake.params_by_type_sql()).collect()}
+    assert set(wide) == {"pump", "freezer"}
+    assert set(PARAM_INPUT_COLUMNS) <= set(wide["pump"].asDict())
+    assert wide["pump"][f"threshold_{METRICS[1]}"] == 6.0 and wide["pump"][f"stuck_after_{METRICS[2]}"] == 27

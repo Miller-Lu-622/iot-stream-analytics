@@ -31,6 +31,8 @@ class StreamConfig:
     trigger_aggregates: str = _env("TRIGGER_AGGREGATES", "10 seconds")
     offline_after_ms: int = int(float(_env("OFFLINE_AFTER_SECONDS", "30")) * 1000)
     lake: bool = _env("LAKE", "0") == "1"  # archive every reading to the Iceberg table lake.iot.readings
+    # "learned": join the parameters the batch job learns (lake.iot.detector_params); "fixed": defaults only
+    detector_params_mode: str = _env("DETECTOR_PARAMS", "fixed")
     trigger_raw: str = _env("TRIGGER_RAW", "30 seconds")
     landing_path: str = _env("LANDING_PATH", "")  # gateway files, e.g. hdfs://namenode:8020/iot/landing
     landed_path: str = _env("LANDED_PATH", "hdfs://namenode:8020/iot/landed")  # where read files are moved

@@ -9,6 +9,10 @@ on HDFS, so the tables need nothing but HDFS. Three tables in ``lake.iot``:
 * ``site_minute``: the batch job's per-site, per-minute report, upserted
   with ``MERGE INTO`` on (site, minute_ms), so re-running a minute is safe.
 * ``site_hour``: hourly rollup of ``site_minute``, merged the same way.
+* ``detector_params``: detector parameters per device type and metric,
+  learnt from ``readings`` by the batch job (``tuning.py``) and overwritten
+  each time, so its snapshots are the history of what was learnt. The stream
+  job joins them onto every reading (``params_by_type_sql``).
 
 Upkeep (``maintain``), run by the batch job every few minutes:
 
@@ -32,6 +36,7 @@ NAMESPACE = f"{CATALOG}.iot"
 READINGS = f"{NAMESPACE}.readings"
 SITE_MINUTE = f"{NAMESPACE}.site_minute"
 SITE_HOUR = f"{NAMESPACE}.site_hour"
+DETECTOR_PARAMS = f"{NAMESPACE}.detector_params"
 HOUR_MS = 3_600_000
 
 
@@ -77,9 +82,21 @@ PARTITIONED BY (days(hour))
 """
 
 
-def create_tables(spark: SparkSession, which: tuple[str, ...] = (READINGS, SITE_MINUTE, SITE_HOUR)) -> None:
+DETECTOR_PARAMS_DDL = f"""
+CREATE TABLE IF NOT EXISTS {DETECTOR_PARAMS} (
+  device_type STRING, metric STRING, devices BIGINT, readings BIGINT, noise_scale DOUBLE, resolution DOUBLE,
+  z_quantile DOUBLE, run_quantile DOUBLE, threshold DOUBLE, stuck_after BIGINT, min_std DOUBLE,
+  learnt_at TIMESTAMP, history_minutes BIGINT
+) USING iceberg
+"""
+
+ALL_TABLES = (READINGS, SITE_MINUTE, SITE_HOUR, DETECTOR_PARAMS)
+
+
+def create_tables(spark: SparkSession, which: tuple[str, ...] = ALL_TABLES) -> None:
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {NAMESPACE}")
-    ddl = {READINGS: READINGS_DDL, SITE_MINUTE: SITE_MINUTE_DDL, SITE_HOUR: SITE_HOUR_DDL}
+    ddl = {READINGS: READINGS_DDL, SITE_MINUTE: SITE_MINUTE_DDL, SITE_HOUR: SITE_HOUR_DDL,
+           DETECTOR_PARAMS: DETECTOR_PARAMS_DDL}
     for table in which:
         spark.sql(ddl[table])
 
@@ -137,6 +154,16 @@ def expire_snapshots(spark: SparkSession, table: str, older_than_ms: int, retain
     t.expireSnapshots().expireOlderThan(older_than_ms).retainLast(retain_last).commit()
 
 
+def params_by_type_sql() -> str:
+    """One row per device type, with ``threshold_<metric>``, ``stuck_after_<metric>`` and
+    ``min_std_<metric>`` columns: the shape the detector's state function reads."""
+    cols = ", ".join(
+        f"max(CASE WHEN metric = '{m}' THEN {k} END) AS {k}_{m}"
+        for k in ("threshold", "stuck_after", "min_std") for m in METRICS
+    )
+    return f"SELECT device_type, {cols} FROM {DETECTOR_PARAMS} GROUP BY device_type"
+
+
 @dataclass
 class TableState:
     data_files: int
@@ -178,7 +205,7 @@ def maintain(spark: SparkSession, now_ms: int, retention_hours: float, keep_snap
     cutoff_ms = now_ms - int(retention_hours * HOUR_MS)
     spark.sql(f"DELETE FROM {READINGS} WHERE event_time < timestamp_millis({cutoff_ms})")
     older_than_ms = now_ms - int(keep_snapshots_minutes * 60_000)
-    for table in (READINGS, SITE_MINUTE, SITE_HOUR):
+    for table in ALL_TABLES:
         expire_snapshots(spark, table, older_than_ms, retain_last=5)
     after = table_state(spark, READINGS)
     return Upkeep(
